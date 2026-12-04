@@ -99,7 +99,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "camera" => Some("camera(\"name\", pos=(x,y,z), target=(x,y,z), fov=73.7 | lens=24, shift=(x,y))"),
         "light" => Some("light(\"point|spot|sun|area\", pos=(x,y,z), target=|dir=, power=W, temp=2700|color=, radius=, size=(w,h), angle=, blend=, name=)"),
         "env" => Some("env(\"sky\", sun_elev=35, sun_azimuth=135, strength=1) | env(\"color\", color=(r,g,b)) | env(\"hdri\", path=\"x.hdr\", rotation=0) | env(\"none\")"),
-        "render" => Some("render(engine=\"cycles|eevee\", samples=128, size=(1280,720), denoise=true, exposure=0, look=\"medium_high_contrast\", camera=, bounces=8)"),
+        "render" => Some("render(engine=\"cycles|eevee|lucerna\", samples=128, size=(1280,720), denoise=true, exposure=0, look=\"medium_high_contrast\", camera=, bounces=8)"),
         "room" => Some("room(w, d, h, t=0.15, openings=[(\"n|s|e|w\", offset, z0, width, height), ...])"),
         _ => None,
     }

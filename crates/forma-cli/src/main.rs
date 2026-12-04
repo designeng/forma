@@ -431,7 +431,7 @@ fn main() {
             let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
             let mut photo_summary: Option<String> = None;
             if let Some(ref photo) = photo_path {
-                match scene.render_photo(photo) {
+                match photo_render(&scene, photo) {
                     Ok(sum) => photo_summary = Some(format!("photo: {} {sum}", photo.display())),
                     Err(e) => {
                         eprintln!("ERR: photo render failed: {e}");
@@ -543,5 +543,15 @@ fn main() {
             }
             process::exit(1);
         }
+    }
+}
+
+/// Photoreal still: pure-Rust Lucerna path tracer for `render(engine="lucerna")`,
+/// otherwise the headless Blender Cycles/EEVEE bridge.
+fn photo_render(scene: &forma_core::Scene, path: &std::path::Path) -> Result<String, String> {
+    if scene.staging.render.engine == forma_lucerna::ENGINE {
+        forma_lucerna::render_to_path(scene, path)
+    } else {
+        scene.render_photo(path).map_err(|e| e.to_string())
     }
 }

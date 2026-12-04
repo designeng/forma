@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 forma-core = { path = "../forma-core" }
 forma-lang = { path = "../forma-lang" }
+forma-lucerna = { path = "../forma-lucerna" }
 serde_json = "1.0"
 
 [lints]

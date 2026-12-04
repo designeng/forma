@@ -8,6 +8,7 @@ version = "0.4.5"
 dependencies = [
  "forma-core",
  "forma-lang",
+ "forma-lucerna",
  "serde_json",
 ]
 
@@ -29,11 +30,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-lucerna"
+version = "0.4.5"
+dependencies = [
+ "forma-core",
+ "forma-lang",
+]
+
+[[package]]
 name = "forma-mcp"
 version = "0.4.5"
 dependencies = [
  "forma-core",
  "forma-lang",
+ "forma-lucerna",
  "serde_json",
 ]
 
