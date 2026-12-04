@@ -8,7 +8,8 @@ import { readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { loadForma } from "../lib/index.mjs";
-import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { renderPhotoFromGlbBytes, writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { preloadLocalAssets } from "./assets.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -18,7 +19,7 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
+      `  forma-3d eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--photo PNG|JPG] [--unit UNIT] [--strict|--no-strict] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
       `  forma-3d lint [--unit UNIT] [--strict|--no-strict] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
       `  forma-3d render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n` +
       `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
@@ -33,6 +34,7 @@ function printHelp() {
       `  --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n` +
       `  --size PX             Preview PNG size in pixels (default: 512)\n` +
       `  --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n` +
+      `  --photo PNG|JPG       Photoreal still of ALL parts via headless Blender Cycles (camera/light/env/render; spec --topic render)\n` +
       `  --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n` +
       `  --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n` +
       `  --critique            Run deterministic craftsmanship lint & assembly contact checks\n` +
@@ -132,6 +134,7 @@ async function main() {
   let outPath = null;
   let renderPath = null;
   let drawPath = null;
+  let photoPath = null;
   let renderSize = 512;
   let renderView = "quad";
   let inFile = null;
@@ -149,6 +152,8 @@ async function main() {
       else outPath = p;
     } else if (a === "--render") {
       renderPath = requireVal(args, i++, a, "PNG path");
+    } else if (a === "--photo") {
+      photoPath = requireVal(args, i++, a, "PNG/JPG path");
     } else if (a === "--draw") {
       drawPath = requireVal(args, i++, a, "SVG path");
     } else if (a === "--size") {
@@ -198,6 +203,7 @@ async function main() {
         usageErr(err instanceof Error ? err.message : String(err));
       }
     }
+    await preloadLocalAssets(session, src);
     const obs = session.eval(src, { dialect, strict });
 
     const partCount = Object.keys(obs.parts ?? {}).length;
@@ -235,6 +241,11 @@ async function main() {
       await writeFile(drawPath, svgData);
     }
 
+    let photoSummary = null;
+    if (photoPath) {
+      photoSummary = await renderPhotoFromGlbBytes(session.exportSceneBytes("glb"), photoPath);
+    }
+
     const lintRep = critique ? session.lint({ includeRawBox }) : null;
     if (isLintCmd) {
       if (asJson) {
@@ -247,6 +258,9 @@ async function main() {
       process.stdout.write(JSON.stringify(payload) + "\n");
     } else {
       process.stdout.write(obs.text + "\n");
+      if (photoSummary !== null) {
+        process.stdout.write(`photo: ${photoPath} ${photoSummary}\n`);
+      }
       if (lintRep && lintRep.critique_text) {
         process.stdout.write(lintRep.critique_text + "\n");
       } else if (lintRep && lintRep.issues?.length > 0 && lintRep.text) {

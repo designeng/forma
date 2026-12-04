@@ -41,6 +41,46 @@ pub struct Material {
     /// Render both sides of faces (emits glTF `doubleSided: true`).
     #[serde(default)]
     pub double_sided: bool,
+    /// Optional image texture maps (keys into the scene texture store) for photoreal rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub textures: Option<MaterialTextures>,
+}
+
+/// Image texture maps of a [`Material`]. Each map is a key into the scene texture store
+/// (`Scene::textures`), embedded into `.glb` scene exports as glTF images.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaterialTextures {
+    /// Base colour (albedo) map, sRGB. Multiplied by `Material::color`.
+    #[serde(default)]
+    pub base_color: Option<String>,
+    /// Tangent-space normal map (OpenGL +Y convention, as glTF).
+    #[serde(default)]
+    pub normal: Option<String>,
+    /// Grayscale roughness map (exported as glTF `metallicRoughnessTexture`).
+    #[serde(default)]
+    pub roughness: Option<String>,
+    /// Real-world size in metres of one texture repeat. Faces without explicit UVs
+    /// (`unwrap()`/box UVs) get world-scale box-projected UVs at this tile size on export.
+    pub tile_m: f32,
+    /// Normal map strength.
+    pub normal_strength: f32,
+    /// Fit one texture repeat to the part's bounding box on every projection plane
+    /// (rugs, artwork, screens) instead of world-scale `tile_m` tiling.
+    #[serde(default)]
+    pub fit: bool,
+}
+
+impl Default for MaterialTextures {
+    fn default() -> Self {
+        Self { base_color: None, normal: None, roughness: None, tile_m: 1.0, normal_strength: 1.0, fit: false }
+    }
+}
+
+impl MaterialTextures {
+    /// All texture-store keys referenced by this material.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        [&self.base_color, &self.normal, &self.roughness].into_iter().flatten().map(String::as_str)
+    }
 }
 
 impl Default for Material {
@@ -55,6 +95,7 @@ impl Default for Material {
             transmission: 0.0,
             ior: 1.5,
             double_sided: false,
+            textures: None,
         }
     }
 }

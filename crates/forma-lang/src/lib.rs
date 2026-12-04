@@ -79,7 +79,7 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate) remesh(remesh,bisect,load) scene(group,inst)"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate) remesh(remesh,bisect,load) scene(group,inst) render(room,camera,light,env,render,mat tex=; photo=)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -96,6 +96,11 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
+        "camera" => Some("camera(\"name\", pos=(x,y,z), target=(x,y,z), fov=73.7 | lens=24, shift=(x,y))"),
+        "light" => Some("light(\"point|spot|sun|area\", pos=(x,y,z), target=|dir=, power=W, temp=2700|color=, radius=, size=(w,h), angle=, blend=, name=)"),
+        "env" => Some("env(\"sky\", sun_elev=35, sun_azimuth=135, strength=1) | env(\"color\", color=(r,g,b)) | env(\"hdri\", path=\"x.hdr\", rotation=0) | env(\"none\")"),
+        "render" => Some("render(engine=\"cycles|eevee\", samples=128, size=(1280,720), denoise=true, exposure=0, look=\"medium_high_contrast\", camera=, bounces=8)"),
+        "room" => Some("room(w, d, h, t=0.15, openings=[(\"n|s|e|w\", offset, z0, width, height), ...])"),
         _ => None,
     }
 }
@@ -138,7 +143,17 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Pass `scene: true` to MCP `export` (or `--scene` in `forma eval` / `forma render` / `forma draw`) to export ALL named parts & instances together (`.glb`/`.blend` hierarchy, `.obj` `o <name>` groups, multi-`<object>` `.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg` previews). Without `--scene`, only the last-modified part exports.\n\
              - Prefix temporary/helper meshes with `_` (e.g. `_bar = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part or instance set with `del(\"name\")`."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        "render" | "interior" | "photo" => Ok(
+            "Forma-Pipe // Interiors & Photoreal Rendering (Blender Cycles bridge):\n\
+             - `walls = room(w, d, h, t=0.15, openings=[(\"s\", 0, 0.9, 1.6, 1.5), (\"e\", 1.2, 0, 0.9, 2.1)])` — wall ring, inner floor area w×d centred on origin, z 0..h; opening = (side n|s|e|w = +Y|-Y|+X|-X, offset along wall from its centre, sill z0 (0 = door), width, height). Add floor/ceiling as separate `box` slabs (e.g. `box(w+2*t, d+2*t, 0.2, z0=-0.2)`), glass as thin boxes with `mat(transmission=1, roughness=0)`.\n\
+             - `mat(..., tex=\"oak.jpg\", normal_tex=, rough_tex=, tile=1.2, normal_strength=1)` — PNG/JPEG maps embedded in scene `.glb`; `tile` = metres per repeat (faces without unwrap()/UVs get world-scale box UVs) or `tile=\"fit\"` (one repeat per part bbox: rugs, artwork). Base colour multiplies `color=` (use white).\n\
+             - `camera(\"main\", pos=(x,y,z), target=(x,y,z), fov=73.7 | lens=24, shift=(0,0.1))` — horizontal FOV in degrees or lens mm (36 mm sensor); keep pos.z == target.z and use vertical `shift` for straight verticals. The last camera (or `render(camera=)`) renders.\n\
+             - `light(\"area\", pos=, target=, size=(w,h), power=200)` window/soft box; `light(\"point\"|\"spot\", pos=, target=, power=60, temp=2700, radius=, angle=, blend=)` lamps (W); `light(\"sun\", dir=(x,y,z), power=3, angle=0.53)` (W/m^2). Auto-named kind_N unless name=.\n\
+             - `env(\"sky\", sun_elev=35, sun_azimuth=135, strength=1)` physical daylight (azimuth CCW from +X) | `env(\"color\", color=(r,g,b))` | `env(\"hdri\", path=\"studio.hdr\", rotation=0)` | `env(\"none\")`.\n\
+             - `render(engine=\"cycles\", samples=128, size=(1280,720), denoise=true, exposure=0, look=\"medium_high_contrast\", camera=\"main\", bounces=8)`.\n\
+             - Render: CLI `forma eval --photo photo.png scene.forma` / MCP `eval(code, photo=\"photo.png\")`. Needs Blender 4.2+ (`BLENDER_BIN`, `FORMA_RENDER_TIMEOUT_SECS=900`, `FORMA_RENDER_DEVICE=cpu`). Scene `.glb` also carries glTF cameras + KHR_lights_punctual. `del(\"name\")` removes a camera/light."
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, render)")),
     }
 }
 

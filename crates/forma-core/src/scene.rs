@@ -11,6 +11,7 @@ use crate::mesh::PolyMesh;
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
+use crate::staging::Staging;
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -109,6 +110,7 @@ struct SceneSnapshot {
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
+    staging: Staging,
 }
 
 /// Full transactional savepoint for `eval_script`, isolated from `undo_stack` and `snapshots`
@@ -146,6 +148,10 @@ pub struct Scene {
     last_exported_rev: Option<u64>,
     /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
     pub unit: Unit,
+    /// Cameras, lights, world environment, and photoreal render settings (snapshotted with geometry).
+    pub staging: Staging,
+    /// Image texture store referenced by `Material::textures` (key -> encoded PNG/JPEG bytes).
+    pub textures: BTreeMap<String, Arc<[u8]>>,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
@@ -177,6 +183,8 @@ impl Scene {
             last_rendered_rev: None,
             last_exported_rev: None,
             unit: Unit::default(),
+            staging: Staging::default(),
+            textures: BTreeMap::new(),
             strict_manifold: false,
             allow_fs_import: true,
             fs_import_root: None,
@@ -273,6 +281,51 @@ impl Scene {
             }
         }
         self.assets.insert(key, bytes);
+    }
+
+    /// Resolve a filesystem path for import, honouring `allow_fs_import` and `fs_import_root`.
+    pub fn resolve_import_path(&self, path: &str) -> Result<std::path::PathBuf, String> {
+        if !self.allow_fs_import {
+            return Err(format!(
+                "filesystem import disabled in sandboxed mode; upload '{path}' in request assets"
+            ));
+        }
+        let canon = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve path '{path}': {e}"))?;
+        if let Some(ref root) = self.fs_import_root {
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+            if !canon.starts_with(&canon_root) {
+                return Err(format!(
+                    "filesystem import path '{path}' escapes allowed directory '{}'",
+                    root.display()
+                ));
+            }
+        }
+        Ok(canon)
+    }
+
+    /// Load a PNG/JPEG texture (uploaded asset key or file path) into the texture store and
+    /// return its store key. Repeated loads of the same key are free.
+    pub fn load_texture(&mut self, path_or_key: &str) -> Result<String, String> {
+        const MAX_TEXTURE_BYTES: usize = 64 << 20;
+        if self.textures.contains_key(path_or_key) {
+            return Ok(path_or_key.to_string());
+        }
+        let bytes = if let Some(b) = self.assets.get(path_or_key) {
+            b.clone()
+        } else {
+            let p = self.resolve_import_path(path_or_key)?;
+            let meta = std::fs::metadata(&p).map_err(|e| format!("cannot read texture '{path_or_key}': {e}"))?;
+            if meta.len() as usize > MAX_TEXTURE_BYTES {
+                return Err(format!("texture '{path_or_key}' exceeds {} MiB", MAX_TEXTURE_BYTES >> 20));
+            }
+            std::fs::read(&p).map_err(|e| format!("cannot read texture '{path_or_key}': {e}"))?
+        };
+        if crate::export::texture_mime(&bytes).is_none() {
+            return Err(format!("texture '{path_or_key}' must be a PNG or JPEG image"));
+        }
+        self.textures.insert(path_or_key.to_string(), Arc::from(bytes));
+        Ok(path_or_key.to_string())
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
@@ -475,7 +528,11 @@ impl Scene {
                 });
             }
         }
-        crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
+        let extras = crate::export::GlbSceneExtras {
+            staging: Some(&self.staging),
+            textures: Some(&self.textures),
+        };
+        crate::export::write_scene_glb_bytes_staged(&nodes, self.unit, opts, extras)
             .map_err(SceneError::OpFailed)
     }
 
@@ -570,6 +627,26 @@ impl Scene {
         }
     }
 
+    /// Photoreal still of ALL parts with this scene's cameras, lights, environment, and render
+    /// settings, path-traced by Blender Cycles (or EEVEE) through the headless Blender bridge.
+    /// Writes `.png`, `.jpg`/`.jpeg`, or `.exr`; returns a one-line render summary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_photo(&self, path: &Path) -> Result<String, SceneError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "exr") {
+            return Err(SceneError::OpFailed(format!(
+                "photo render supports .png, .jpg, .jpeg, .exr (got '{}')",
+                path.display()
+            )));
+        }
+        let glb = self.export_scene_glb_bytes(true)?;
+        crate::export::render_photo_from_glb_bytes(&glb, path).map_err(SceneError::OpFailed)
+    }
+
     pub fn part_names(&self) -> Vec<String> {
         self.parts.keys().cloned().collect()
     }
@@ -614,6 +691,7 @@ impl Scene {
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
+            staging: self.staging.clone(),
         }
     }
 
@@ -627,7 +705,10 @@ impl Scene {
     }
 
     pub fn commit_transaction(&mut self, tx: SceneTransaction) {
-        if self.revision > tx.pre_revision || self.unit != tx.pre_snapshot.unit {
+        if self.revision > tx.pre_revision
+            || self.unit != tx.pre_snapshot.unit
+            || self.staging != tx.pre_snapshot.staging
+        {
             self.revision = tx.pre_revision + 1;
         }
         // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
@@ -649,6 +730,7 @@ impl Scene {
         self.op_counter = tx.pre_snapshot.op_counter;
         self.revision = tx.pre_revision;
         self.unit = tx.pre_snapshot.unit;
+        self.staging = tx.pre_snapshot.staging;
         self.snapshots = tx.snapshots;
         self.undo_stack = tx.undo_stack;
         self.query_notes.clear();
@@ -692,6 +774,7 @@ impl Scene {
         self.op_counter = snap.op_counter;
         self.revision += 1;
         self.unit = snap.unit;
+        self.staging = snap.staging;
         self.query_notes.clear();
         self.eval_warnings.clear();
         Ok(())
@@ -707,6 +790,7 @@ impl Scene {
         self.op_counter = snap.op_counter;
         self.revision += 1;
         self.unit = snap.unit;
+        self.staging = snap.staging;
         self.query_notes.clear();
         self.eval_warnings.clear();
         Ok(())
@@ -1425,6 +1509,9 @@ impl Scene {
         }
         for note in &self.query_notes {
             lines.push(format!("query: {note}"));
+        }
+        if let Some(st) = self.staging.summary() {
+            lines.push(st);
         }
         if let Some(sync) = self.sync_status(true) {
             lines.push(sync);

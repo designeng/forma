@@ -12,7 +12,8 @@ import { dirname, extname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadForma } from "../lib/index.mjs";
-import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { preloadLocalAssets } from "./assets.mjs";
+import { renderPhotoFromGlbBytes, writeBlendFromGlbBytes } from "./blend-bridge.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -40,6 +41,7 @@ function buildToolsSchema(specPipe) {
             type: "string",
             enum: ["quad", "front", "back", "right", "left", "top", "iso"],
           },
+          photo: { type: "string", description: "Cycles photo .png/.jpg (topic render)." },
         },
         required: ["code"],
       },
@@ -52,7 +54,7 @@ function buildToolsSchema(specPipe) {
         properties: {
           topic: {
             type: "string",
-            enum: ["deform", "curves", "uv", "remesh", "scene"],
+            enum: ["deform", "curves", "uv", "remesh", "scene", "render"],
             description: "Spec topic.",
           },
           part: { type: "string" },
@@ -84,6 +86,7 @@ function buildToolsSchema(specPipe) {
           scene: { type: "boolean", description: "All parts." },
           size: { type: "integer", description: "PNG px." },
           view: { type: "string", description: "quad|front|back|right|left|top|iso" },
+          photo: { type: "string", description: "Cycles photo .png/.jpg." },
         },
       },
     },
@@ -213,6 +216,25 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
   ];
 }
 
+const MAX_INLINE_PHOTO = 4 << 20;
+
+function photoArg(args) {
+  return typeof args?.photo === "string" && args.photo.trim() ? args.photo.trim() : null;
+}
+
+/** Photoreal Blender/Cycles still of the whole staged scene; small PNGs are returned inline. */
+async function photoExport(session, p) {
+  const t0 = performance.now();
+  const summary = await renderPhotoFromGlbBytes(session.exportSceneBytes("glb"), p);
+  let inline = null;
+  if (extname(p).toLowerCase() === ".png") {
+    const bytes = await readFile(p);
+    if (bytes.length <= MAX_INLINE_PHOTO) inline = bytes;
+  }
+  const secs = (performance.now() - t0) / 1000;
+  return [`OK photo '${p}' ${summary} [${secs.toFixed(1)}s]`, inline];
+}
+
 function multiPartSingleExportNote(session, part, isScene) {
   if (isScene || part) return null;
   const sync = session.syncStatus();
@@ -220,22 +242,6 @@ function multiPartSingleExportNote(session, part, isScene) {
   if (count <= 1) return null;
   const last = sync.last_part || "last";
   return `NOTE: exported last part '${last}' only (parts=${count}); pass scene=true for all parts`;
-}
-
-async function preloadLocalAssets(session, code) {
-  const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
-  const seen = new Set();
-  for (const m of code.matchAll(re)) {
-    const key = m[1].trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    try {
-      const bytes = await readFile(key);
-      session.insertAsset(key, bytes);
-    } catch {
-      // Let Forma's own load() report missing/invalid files cleanly
-    }
-  }
 }
 
 async function handleToolCall(engine, session, name, args) {
@@ -253,7 +259,8 @@ async function handleToolCall(engine, session, name, args) {
       if (typeof critique === "string" && critique.length > 0) {
         lines.push(critique);
       }
-      if (outPaths.length === 0) {
+      const photo = photoArg(args);
+      if (outPaths.length === 0 && !photo) {
         return [false, lines.join("\n"), []];
       }
       const part = typeof args.part === "string" ? args.part.trim() : "";
@@ -274,8 +281,20 @@ async function handleToolCall(engine, session, name, args) {
           return [true, lines.join("\n"), []];
         }
       }
-      const note = multiPartSingleExportNote(session, part, isScene);
-      if (note) lines.push(note);
+      if (photo) {
+        try {
+          const [msg, img] = await photoExport(session, photo);
+          lines.push(msg);
+          if (img) pngs.push(img);
+        } catch (photoErr) {
+          lines.push(`ERR: photo '${photo}': ${photoErr instanceof Error ? photoErr.message : String(photoErr)}`);
+          return [true, lines.join("\n"), []];
+        }
+      }
+      if (outPaths.length > 0) {
+        const note = multiPartSingleExportNote(session, part, isScene);
+        if (note) lines.push(note);
+      }
       return [false, lines.join("\n"), pngs];
     }
     if (name === "inspect") {
@@ -301,7 +320,8 @@ async function handleToolCall(engine, session, name, args) {
       return [false, msg, []];
     }
     if (name === "export") {
-      const paths = collectExportPaths(args);
+      const photo = photoArg(args);
+      const paths = photo && args?.path === undefined && args?.paths === undefined ? [] : collectExportPaths(args);
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
       const size = Number.isInteger(args.size) ? args.size : 512;
@@ -314,8 +334,15 @@ async function handleToolCall(engine, session, name, args) {
         lines.push(msg);
         if (pngBytes) pngs.push(pngBytes);
       }
-      const note = multiPartSingleExportNote(session, part, isScene);
-      if (note) lines.push(note);
+      if (photo) {
+        const [msg, img] = await photoExport(session, photo);
+        lines.push(msg);
+        if (img) pngs.push(img);
+      }
+      if (paths.length > 0) {
+        const note = multiPartSingleExportNote(session, part, isScene);
+        if (note) lines.push(note);
+      }
       return [false, lines.join("\n"), pngs];
     }
     return [true, `ERR: unknown tool '${name}' (valid: eval, inspect, tx, export)`, []];

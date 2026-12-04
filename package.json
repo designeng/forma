@@ -47,6 +47,7 @@
     "docs/",
     "wasm/forma.wasm",
     "grammar/forma_pipe.gbnf",
+    "blender/forma_photo.py",
     "SKILL.md",
     "AGENTS.md",
     "llms.txt",

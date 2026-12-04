@@ -27,14 +27,16 @@ pub mod render;
 pub mod scene;
 pub mod selector;
 pub mod spatial;
+pub mod staging;
 pub mod units;
 pub mod uv;
 pub mod uv_policy;
 
 pub use features::{CylindricalFeature, MeshFeatures, PlanarRegion, WallThicknessReport};
 pub use invariants::{LintFinding, LintOptions, LintReport, LintSeverity, MeshInvariants};
-pub use mesh::{Face, LineageId, Material, PolyMesh};
+pub use mesh::{Face, LineageId, Material, MaterialTextures, PolyMesh};
 pub use scene::{Observation, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use spatial::{ClearanceReport, ContactKind, PartContact, SectionReport};
+pub use staging::{Camera, Environment, Light, LightKind, RenderSettings, Staging};
 pub use units::Unit;

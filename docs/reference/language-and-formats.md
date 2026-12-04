@@ -65,6 +65,7 @@ Query via `forma spec --topic <name>`, `npx forma-3d spec --topic <name>`, `GET 
 | `curves` | `curves` | `bezier([(x,y,z), ...], segs=24)`, `nurbs([(x,y,z), ...], degree=3, segs=32, weights=)`, `extrude2d(outer, z0, z1, holes=...)`, `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` |
 | `uv` | `uv`, `normals` | `smooth(angle=35, weighted=true)`, `flat()`, `unwrap(angle=45, margin=0.01)`, `decimate(ratio=0.5, faces=)` |
 | `remesh` | `remesh` | `remesh(voxel_size=0.0)` (`0` = auto `diag/28`), `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)`, `load("path.glb\|obj\|stl", yup=)` |
+| `render` | `render`, `interior`, `photo` | `room(w, d, h, t=0.15, openings=[(side, offset, z0, width, height), ...])` wall ring with openings; `camera(name, pos=, target=, fov=\|lens=, shift=)`; `light("point"\|"spot"\|"sun"\|"area", pos=, target=\|dir=, power=, temp=\|color=, radius=, size=, angle=, blend=, name=)`; `env("sky"\|"color"\|"hdri"\|"none", ...)`; `render(engine=, samples=, size=, denoise=, exposure=, look=, camera=, bounces=)`; `mat(..., tex=, normal_tex=, rough_tex=, tile=\|"fit", normal_strength=)`; photo output via CLI `--photo` / MCP `photo`. |
 | `scene` | `scene` | Multi-object scene graph export & rendering (`--scene` in CLI, `scene: true` in MCP `export` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, and `.svg`, `exportSceneBytes(format)` in JS/TS); `_`-prefixed locals and `del("name")`. |
 
 ## Invariant metrics (`MeshInvariants`)
@@ -95,7 +96,7 @@ Query via `forma spec --topic <name>`, `npx forma-3d spec --topic <name>`, `GET 
 
 | Format | Extension | Direction | Unit handling | Axis / notes |
 | --- | --- | --- | --- | --- |
-| Binary glTF 2.0 | `.glb` | Import + Export | Scaled to meters (`meters_per_unit()`) | Y-up conversion, sRGB→linear PBR materials (`alphaMode: "BLEND"`, `doubleSided`, `emissiveFactor`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_emissive_strength`), optional `TEXCOORD_0` UVs (via `unwrap()`); supports multi-node `--scene` / `scene: true`. |
+| Binary glTF 2.0 | `.glb` | Import + Export | Scaled to meters (`meters_per_unit()`) | Y-up conversion, sRGB→linear PBR materials (`alphaMode: "BLEND"`, `doubleSided`, `emissiveFactor`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_emissive_strength`), optional `TEXCOORD_0` UVs (via `unwrap()`, or world-scale/fitted box UVs for textured materials); scene exports also embed PNG/JPEG texture maps and staging (glTF `cameras`, `KHR_lights_punctual`, root `extras.forma_staging`); supports multi-node `--scene` / `scene: true`. |
 | STEP AP214 | `.step`, `.stp` | Export | Declares model unit in header | Faceted B-Rep solid for CAD interoperability; supports multi-solid `--scene` / `scene: true`. |
 | 3D Manufacturing Format | `.3mf` | Export | Declares `model/@unit` | Ready for modern 3D-printing slicers; supports multi-object `--scene` / `scene: true`. |
 | Binary STL | `.stl` | Import + Export | Raw model units (format has no unit field) | Triangulated mesh; supports combined `--scene` / `scene: true`. |
@@ -103,3 +104,4 @@ Query via `forma spec --topic <name>`, `npx forma-3d spec --topic <name>`, `GET 
 | PNG preview | `.png` | Export | Scale-invariant framed view | Pure-Rust software rasterizer (4-view `quad` default; single views on native CLI); supports `--scene` / `scene: true` to render all named parts together with materials. |
 | SVG blueprint | `.svg` | Export | Dimensioned in model units | 3-view orthographic engineering drawing; supports `--scene` / `scene: true` for multi-part scenes. |
 | Blender file | `.blend` | Export (CLI & MCP) | Scaled to meters via glTF bridge | Invokes local Blender (`BLENDER_BIN` or `blender` on `PATH`); supports `--scene` / `scene: true`. |
+| Photoreal still | `.png`, `.jpg`, `.jpeg`, `.exr` | Export (CLI `--photo`, MCP `photo`) | Scaled to meters via glTF bridge | Always the whole scene; headless Blender Cycles/EEVEE with cameras, lights, world, and render settings rebuilt from `extras.forma_staging` ([`blender/forma_photo.py`](../../blender/forma_photo.py)). |

@@ -84,7 +84,8 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer" },
-                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] }
+                    "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] },
+                    "photo": { "type": "string", "description": "Cycles photo .png/.jpg (topic render)." }
                 },
                 "required": ["code"]
             }
@@ -97,7 +98,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["deform", "curves", "uv", "remesh", "scene"],
+                        "enum": ["deform", "curves", "uv", "remesh", "scene", "render"],
                         "description": "Spec topic."
                     },
                     "part": { "type": "string" },
@@ -128,7 +129,8 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer", "description": "PNG px." },
-                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
+                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" },
+                    "photo": { "type": "string", "description": "Cycles photo .png/.jpg." }
                 }
             }
         }
@@ -299,6 +301,35 @@ fn export_single_path(
     }
 }
 
+/// Photoreal Blender/Cycles still of the whole staged scene; small PNGs are returned inline.
+fn photo_export(scene: &mut Scene, p: &str) -> Result<(String, Option<Vec<u8>>), String> {
+    const MAX_INLINE_PHOTO: usize = 4 << 20;
+    let path = PathBuf::from(p);
+    let t0 = Instant::now();
+    let summary = scene.render_photo(&path).map_err(|e| format!("ERR: photo '{p}': {e}"))?;
+    scene.mark_rendered();
+    let is_png = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let inline = if is_png {
+        std::fs::read(&path).ok().filter(|b| b.len() <= MAX_INLINE_PHOTO)
+    } else {
+        None
+    };
+    Ok((
+        format!("OK photo '{p}' {summary} [{:.1}s]", t0.elapsed().as_secs_f64()),
+        inline,
+    ))
+}
+
+fn photo_arg(args: &Value) -> Option<&str> {
+    args.get("photo")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn multi_part_single_export_note(scene: &Scene, part: Option<&str>, is_scene: bool) -> Option<String> {
     if is_scene || part.is_some() {
         return None;
@@ -332,7 +363,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
             if let Some(crit) = scene.lint(forma_core::LintOptions::default()).critique_text() {
                 lines.push(crit);
             }
-            if out_paths.is_empty() {
+            if out_paths.is_empty() && photo_arg(args).is_none() {
                 return ToolCallResult::ok(lines.join("\n"));
             }
             let part = args
@@ -367,8 +398,22 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                     }
                 }
             }
-            if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
-                lines.push(note);
+            if let Some(p) = photo_arg(args) {
+                match photo_export(scene, p) {
+                    Ok((msg, img)) => {
+                        lines.push(msg);
+                        pngs.extend(img);
+                    }
+                    Err(e) => {
+                        lines.push(e);
+                        return ToolCallResult::err(lines.join("\n"));
+                    }
+                }
+            }
+            if !out_paths.is_empty() {
+                if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
+                    lines.push(note);
+                }
             }
             ToolCallResult::ok_with_pngs(lines.join("\n"), pngs)
         }
@@ -449,6 +494,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
         "export" => {
             let paths = match collect_export_paths(args) {
                 Ok(p) => p,
+                Err(_) if photo_arg(args).is_some() => Vec::new(),
                 Err(e) => return ToolCallResult::err(e),
             };
             let part = args
@@ -478,8 +524,19 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                     Err(e) => return ToolCallResult::err(e),
                 }
             }
-            if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
-                messages.push(note);
+            if let Some(p) = photo_arg(args) {
+                match photo_export(scene, p) {
+                    Ok((msg, img)) => {
+                        messages.push(msg);
+                        pngs.extend(img);
+                    }
+                    Err(e) => return ToolCallResult::err(e),
+                }
+            }
+            if !paths.is_empty() {
+                if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
+                    messages.push(note);
+                }
             }
             ToolCallResult::ok_with_pngs(messages.join("\n"), pngs)
         }
@@ -696,6 +753,35 @@ mod tests {
     }
 
     #[test]
+    fn photo_param_schema_and_errors() {
+        let schema = tools_schema();
+        let tools = schema.as_array().unwrap();
+        for name in ["eval", "export"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(t["inputSchema"]["properties"]["photo"]["type"], json!("string"), "{name}");
+        }
+        let mut scene = Scene::new();
+        // Unsupported extension fails before Blender is ever invoked; eval result is kept.
+        let r = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "a = box(1,1,1)\ncamera(\"c\", (3,3,2), (0,0,0))", "photo": "shot.webp" }),
+        );
+        assert!(r.is_error);
+        assert!(r.text.contains("staging: cams=1 (active=c)"), "{}", r.text);
+        assert!(r.text.contains("ERR: photo 'shot.webp'") && r.text.contains("supports .png"), "{}", r.text);
+        assert!(scene.get_part("a").is_ok());
+        // export(photo=...) alone needs no path/paths.
+        let r2 = handle_tool_call(&mut scene, "export", &json!({ "photo": "shot.gif" }));
+        assert!(r2.is_error && r2.text.contains("supports .png"), "{}", r2.text);
+        let r3 = handle_tool_call(&mut scene, "export", &json!({}));
+        assert!(r3.is_error && r3.text.contains("missing 'path'"), "{}", r3.text);
+        // The render topic is discoverable.
+        let topic = handle_tool_call(&mut scene, "inspect", &json!({ "topic": "render" }));
+        assert!(!topic.is_error && topic.text.contains("camera(\"main\""), "{}", topic.text);
+    }
+
+    #[test]
     fn schema_and_tool_parity() {
         let schema = tools_schema();
         let tools = schema.as_array().unwrap();
@@ -703,7 +789,7 @@ mod tests {
         let topic_prop = &inspect["inputSchema"]["properties"]["topic"];
         assert_eq!(
             topic_prop["enum"],
-            json!(["deform", "curves", "uv", "remesh", "scene"])
+            json!(["deform", "curves", "uv", "remesh", "scene", "render"])
         );
         assert!(topic_prop["description"].as_str().is_some());
 

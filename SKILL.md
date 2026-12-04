@@ -114,6 +114,7 @@ Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric 
   - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
   - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
+  - `render`: `room(w, d, h, openings=[...])`, textured `mat(tex=, normal_tex=, rough_tex=, tile=)`, `camera()`, `light()`, `env()`, `render()`; photoreal Blender Cycles still via `--photo shot.png` / MCP `photo` (see `docs/how-to/interior-photo.md`)
 
 ---
 

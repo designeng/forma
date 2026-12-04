@@ -388,6 +388,11 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "text3d" | "text" => 3,
         "gear" => 5,
         "load" | "import" => 2,
+        "camera" => 4,
+        "light" => 4,
+        "env" => 1,
+        "render" => 0,
+        "room" => 4,
         _ => return None,
     })
 }
@@ -431,7 +436,7 @@ const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "camera", "light", "env", "render", "room",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -534,6 +539,11 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "camera" => &["name", "pos", "target", "look_at", "fov", "lens", "shift"],
+        "light" => &["kind", "type", "pos", "target", "dir", "power", "watts", "strength", "color", "temp", "kelvin", "radius", "size", "angle", "blend", "name"],
+        "env" => &["kind", "type", "sun_elev", "elevation", "sun_azimuth", "azimuth", "sun_disc", "color", "path", "hdri", "strength", "rotation", "rot"],
+        "render" => &["engine", "samples", "spp", "size", "denoise", "exposure", "look", "camera", "bounces"],
+        "room" => &["w", "width", "d", "depth", "h", "height", "t", "wall", "openings", "rot", "rotate", "at", "center", "z0"],
         _ => return None,
     })
 }
@@ -565,6 +575,11 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "transmission",
             "ior",
             "double_sided",
+            "tex",
+            "normal_tex",
+            "rough_tex",
+            "tile",
+            "normal_strength",
             "faces",
             "tag",
         ],
@@ -1473,6 +1488,187 @@ impl<'a> Parser<'a> {
                 self.scene.unit = forma_core::Unit::parse(name).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
+            "camera" => {
+                let cam_name = kw.get("name").or_else(|| pos.first()).ok_or(format!("{ctx}: missing camera name"))?.as_str(&ctx)?.to_string();
+                let cpos = kw.get("pos").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing pos=(x,y,z)"))?.as_vec3(&ctx)?;
+                let target = kw.get("target").or_else(|| kw.get("look_at")).or_else(|| pos.get(2)).ok_or(format!("{ctx}: missing target=(x,y,z)"))?.as_vec3(&ctx)?;
+                if (target - cpos).len_sq() < 1e-18 {
+                    return Err(format!("{ctx}: target must differ from pos"));
+                }
+                let hfov = if let Some(lv) = kw.get("lens") {
+                    let lens = lv.as_num(&ctx)?;
+                    if !(lens.is_finite() && (4.0..=1200.0).contains(&lens)) {
+                        return Err(format!("{ctx}: lens must be 4..=1200 mm (got {lens})"));
+                    }
+                    forma_core::Camera::hfov_from_lens_mm(lens)
+                } else {
+                    get_num(3, "fov", Some(forma_core::staging::DEFAULT_HFOV_DEG))?
+                };
+                if !(hfov.is_finite() && (1.0..=170.0).contains(&hfov)) {
+                    return Err(format!("{ctx}: fov must be 1..=170 degrees (horizontal, got {hfov})"));
+                }
+                let shift = match kw.get("shift") {
+                    None => [0.0, 0.0],
+                    Some(Val::Num(y)) => [0.0, *y],
+                    Some(Val::List(v)) if v.len() == 2 => [v[0].as_num(&ctx)?, v[1].as_num(&ctx)?],
+                    Some(_) => return Err(format!("{ctx}: shift must be a number (vertical) or (x, y)")),
+                };
+                self.scene.staging.set_camera(cam_name, forma_core::Camera { pos: cpos, target, hfov_deg: hfov, shift });
+                return Ok(Val::Bool(true));
+            }
+            "light" => {
+                use forma_core::LightKind;
+                let kind = kw.get("kind").or_else(|| kw.get("type")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing kind (point|spot|sun|area)"))?.as_str(&ctx)?.to_lowercase();
+                let lpos = kw.get("pos").or_else(|| pos.get(1)).map(|v| v.as_vec3(&ctx)).transpose()?;
+                let target = kw.get("target").or_else(|| pos.get(2)).map(|v| v.as_vec3(&ctx)).transpose()?;
+                let dir = kw.get("dir").map(|v| v.as_vec3(&ctx)).transpose()?;
+                let (lpos, target) = match (lpos, target, dir) {
+                    (Some(p), Some(t), None) => (p, t),
+                    (Some(p), None, Some(d)) => (p, p + d),
+                    (Some(p), None, None) => (p, p - Vec3::Z),
+                    (None, None, Some(d)) if kind == "sun" => (Vec3::ZERO - d, Vec3::ZERO),
+                    (None, Some(t), None) if kind == "sun" => (Vec3::Z, Vec3::Z + t),
+                    _ => return Err(format!("{ctx}: give pos=(x,y,z) with target= or dir= (sun: dir= only)")),
+                };
+                if (target - lpos).len_sq() < 1e-18 {
+                    return Err(format!("{ctx}: target must differ from pos"));
+                }
+                let lkind = match kind.as_str() {
+                    "point" => LightKind::Point { radius: kw.get("radius").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.05).max(0.0) },
+                    "spot" => LightKind::Spot {
+                        radius: kw.get("radius").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.03).max(0.0),
+                        angle_deg: kw.get("angle").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0).clamp(1.0, 180.0),
+                        blend: kw.get("blend").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.15).clamp(0.0, 1.0),
+                    },
+                    "sun" => LightKind::Sun { angle_deg: kw.get("angle").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.53).clamp(0.0, 90.0) },
+                    "area" => {
+                        let (sx, sy) = match kw.get("size") {
+                            None => (1.0, 1.0),
+                            Some(Val::Num(v)) => (*v, *v),
+                            Some(Val::List(v)) if v.len() == 2 => (v[0].as_num(&ctx)?, v[1].as_num(&ctx)?),
+                            Some(_) => return Err(format!("{ctx}: size must be a number or (w, h)")),
+                        };
+                        if !(sx > 0.0 && sy > 0.0 && sx.is_finite() && sy.is_finite()) {
+                            return Err(format!("{ctx}: area light size must be positive"));
+                        }
+                        LightKind::Area { size_x: sx, size_y: sy }
+                    }
+                    other => return Err(format!("{ctx}: unknown light kind '{other}' (point|spot|sun|area)")),
+                };
+                let default_power = match lkind { LightKind::Sun { .. } => 3.0, LightKind::Area { .. } => 200.0, _ => 60.0 };
+                let power = kw.get("power").or_else(|| kw.get("watts")).or_else(|| kw.get("strength")).or_else(|| pos.get(3))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(default_power);
+                if !(power.is_finite() && power >= 0.0) {
+                    return Err(format!("{ctx}: power must be >= 0 (W; sun: W/m^2)"));
+                }
+                let color = if let Some(t) = kw.get("temp").or_else(|| kw.get("kelvin")) {
+                    forma_core::staging::kelvin_to_srgb(t.as_num(&ctx)?)
+                } else if let Some(c) = kw.get("color") {
+                    let c = c.as_rgba(&ctx)?;
+                    [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                let lname = match kw.get("name") {
+                    Some(v) => v.as_str(&ctx)?.to_string(),
+                    None => {
+                        let n = self.scene.staging.lights.keys().filter(|k| k.starts_with(&format!("{kind}_"))).count();
+                        format!("{kind}_{}", n + 1)
+                    }
+                };
+                self.scene.staging.lights.insert(lname, forma_core::Light { kind: lkind, pos: lpos, target, color, power });
+                return Ok(Val::Bool(true));
+            }
+            "env" => {
+                use forma_core::Environment;
+                let kind = kw.get("kind").or_else(|| kw.get("type")).or_else(|| pos.first()).map(|v| v.as_str(&ctx)).transpose()?
+                    .unwrap_or(if kw.contains_key("hdri") || kw.contains_key("path") { "hdri" } else if kw.contains_key("color") { "color" } else { "sky" })
+                    .to_lowercase();
+                let strength = kw.get("strength").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                if !(strength.is_finite() && strength >= 0.0) {
+                    return Err(format!("{ctx}: strength must be >= 0"));
+                }
+                let env = match kind.as_str() {
+                    "sky" => Environment::Sky {
+                        sun_elevation: kw.get("sun_elev").or_else(|| kw.get("elevation")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0).clamp(-10.0, 90.0),
+                        sun_azimuth: kw.get("sun_azimuth").or_else(|| kw.get("azimuth")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(135.0),
+                        strength,
+                        sun_disc: kw.get("sun_disc").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true),
+                    },
+                    "color" => {
+                        let c = kw.get("color").map(|v| v.as_rgba(&ctx)).transpose()?.unwrap_or([0.8, 0.8, 0.8, 1.0]);
+                        Environment::Color { color: [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)], strength }
+                    }
+                    "hdri" => {
+                        let path = kw.get("hdri").or_else(|| kw.get("path")).ok_or(format!("{ctx}: missing hdri=\"file.hdr|.exr\""))?.as_str(&ctx)?;
+                        // Uploaded/preloaded assets (WASM/npm, sandboxed servers) keep the caller's path;
+                        // otherwise resolve on disk under the import guard.
+                        let resolved = if self.scene.assets.contains_key(path) {
+                            path.to_string()
+                        } else {
+                            self.scene.resolve_import_path(path).map_err(|e| format!("{ctx}: {e}"))?.to_string_lossy().into_owned()
+                        };
+                        Environment::Hdri {
+                            path: resolved,
+                            strength,
+                            rotation_deg: kw.get("rotation").or_else(|| kw.get("rot")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        }
+                    }
+                    "none" | "off" => {
+                        self.scene.staging.environment = None;
+                        return Ok(Val::Bool(true));
+                    }
+                    other => return Err(format!("{ctx}: unknown env kind '{other}' (sky|color|hdri|none)")),
+                };
+                self.scene.staging.environment = Some(env);
+                return Ok(Val::Bool(true));
+            }
+            "render" => {
+                let mut r = self.scene.staging.render.clone();
+                if let Some(v) = kw.get("engine") {
+                    let e = v.as_str(&ctx)?.to_lowercase();
+                    if !matches!(e.as_str(), "cycles" | "eevee") {
+                        return Err(format!("{ctx}: engine must be \"cycles\" or \"eevee\""));
+                    }
+                    r.engine = e;
+                }
+                if let Some(v) = kw.get("samples").or_else(|| kw.get("spp")) {
+                    r.samples = whole_count(v.as_num(&ctx)?, &ctx)?.clamp(1, 65536) as u32;
+                }
+                if let Some(v) = kw.get("size") {
+                    let (w, h) = match v {
+                        Val::List(l) if l.len() == 2 => (l[0].as_num(&ctx)?, l[1].as_num(&ctx)?),
+                        _ => return Err(format!("{ctx}: size must be (width, height) in pixels")),
+                    };
+                    if !(16.0..=16384.0).contains(&w) || !(16.0..=16384.0).contains(&h) {
+                        return Err(format!("{ctx}: size must be 16..=16384 px per side"));
+                    }
+                    r.width = w.round() as u32;
+                    r.height = h.round() as u32;
+                }
+                if let Some(v) = kw.get("denoise") {
+                    r.denoise = v.as_bool(&ctx)?;
+                }
+                if let Some(v) = kw.get("exposure") {
+                    r.exposure = v.as_num(&ctx)?.clamp(-10.0, 10.0);
+                }
+                if let Some(v) = kw.get("look") {
+                    r.look = v.as_str(&ctx)?.to_lowercase().replace([' ', '-'], "_");
+                }
+                if let Some(v) = kw.get("camera") {
+                    let c = v.as_str(&ctx)?;
+                    if !self.scene.staging.cameras.contains_key(c) {
+                        let known: Vec<&str> = self.scene.staging.cameras.keys().map(String::as_str).collect();
+                        return Err(format!("{ctx}: unknown camera '{c}' (cameras: {})", if known.is_empty() { "none".to_string() } else { known.join(", ") }));
+                    }
+                    r.camera = Some(c.to_string());
+                }
+                if let Some(v) = kw.get("bounces") {
+                    r.bounces = whole_count(v.as_num(&ctx)?, &ctx)?.clamp(1, 128) as u32;
+                }
+                self.scene.staging.render = r;
+                return Ok(Val::Bool(true));
+            }
             "undo" => {
                 self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
                 self.vars.clear();
@@ -1488,6 +1684,9 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("tag"))
                     .ok_or(format!("{ctx}: missing part name"))?
                     .as_str(&ctx)?;
+                if self.scene.staging.remove(target) {
+                    return Ok(Val::Bool(true));
+                }
                 self.scene.remove_part(target).map_err(|e| format!("{ctx}: {e}"))?;
                 self.vars.remove(target);
                 return Ok(Val::Bool(true));
@@ -1917,6 +2116,33 @@ impl<'a> Parser<'a> {
                 forma_core::primitives::make_gear(teeth, module, h, pa, bore, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
+            "room" => {
+                let w = get_num_any(0, &["w", "width"], None)?;
+                let d = get_num_any(1, &["d", "depth"], None)?;
+                let h = get_num_any(2, &["h", "height"], None)?;
+                let t = get_num_any(3, &["t", "wall"], Some(0.15))?;
+                let openings = match kw.get("openings") {
+                    None => Vec::new(),
+                    Some(Val::List(items)) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for it in items {
+                            match it {
+                                Val::List(f) if f.len() == 5 => out.push((
+                                    f[0].as_str(&ctx)?.to_string(),
+                                    f[1].as_num(&ctx)?,
+                                    f[2].as_num(&ctx)?,
+                                    f[3].as_num(&ctx)?,
+                                    f[4].as_num(&ctx)?,
+                                )),
+                                _ => return Err(format!("{ctx}: each opening is (\"n|s|e|w\", offset, z0, width, height)")),
+                            }
+                        }
+                        out
+                    }
+                    Some(_) => return Err(format!("{ctx}: openings must be a list of (side, offset, z0, width, height)")),
+                };
+                make_room(w, d, h, t, &openings, op_id).map_err(|e| format!("{ctx}: {e}"))?
+            }
             "load" | "import" => {
                 let path_or_key = kw
                     .get("path")
@@ -2260,6 +2486,39 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(false);
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
+                let mut load_tex = |key: &str| -> Result<Option<String>, String> {
+                    match kw.get(key) {
+                        None => Ok(None),
+                        Some(v) => self.scene.load_texture(v.as_str(&ctx)?).map(Some).map_err(|e| format!("{ctx}: {e}")),
+                    }
+                };
+                let tex_base = load_tex("tex")?;
+                let tex_normal = load_tex("normal_tex")?;
+                let tex_rough = load_tex("rough_tex")?;
+                let textures = if tex_base.is_some() || tex_normal.is_some() || tex_rough.is_some() {
+                    let (tile, fit) = match kw.get("tile") {
+                        None => (1.0, false),
+                        Some(Val::Str(s)) if s.eq_ignore_ascii_case("fit") => (1.0, true),
+                        Some(v) => (v.as_num(&ctx).map_err(|_| format!("{ctx}: tile must be metres per repeat or \"fit\""))?, false),
+                    };
+                    if !(tile.is_finite() && tile > 1e-6) {
+                        return Err(format!("{ctx}: tile must be a positive size in metres per texture repeat (or \"fit\")"));
+                    }
+                    let normal_strength = kw.get("normal_strength").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                    Some(forma_core::MaterialTextures {
+                        base_color: tex_base,
+                        normal: tex_normal,
+                        roughness: tex_rough,
+                        tile_m: tile as f32,
+                        normal_strength: normal_strength.clamp(0.0, 10.0) as f32,
+                        fit,
+                    })
+                } else {
+                    if kw.contains_key("tile") || kw.contains_key("normal_strength") {
+                        self.scene.push_warning(format!("{ctx}: tile/normal_strength ignored without tex=, normal_tex=, or rough_tex="));
+                    }
+                    None
+                };
                 let mat = forma_core::Material {
                     name: mname,
                     color: rgba,
@@ -2270,6 +2529,7 @@ impl<'a> Parser<'a> {
                     transmission: transmission.clamp(0.0, 1.0),
                     ior: ior.clamp(1.0, 3.0),
                     double_sided,
+                    textures,
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
@@ -2420,6 +2680,70 @@ impl<'a> Parser<'a> {
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'{}", unknown_name_hint(op_name, PIPE_OP_NAMES))),
         }
     }
+}
+
+/// Interior wall ring: inner footprint `w` × `d` centred on the origin, walls `t` thick from
+/// z=0 to z=`h`, with rectangular openings `(side, offset, z0, width, height)` cut through.
+/// `side` is `n`/`s`/`e`/`w` (+Y/-Y/+X/-X); `offset` runs along the wall from its centre
+/// (+X on n/s walls, +Y on e/w walls); `z0` is the sill height (0 = door).
+fn make_room(w: f64, d: f64, h: f64, t: f64, openings: &[(String, f64, f64, f64, f64)], op_id: u32) -> Result<PolyMesh, String> {
+    for (nm, v) in [("w", w), ("d", d), ("h", h), ("t", t)] {
+        if !(v.is_finite() && v > 1e-6) {
+            return Err(format!("room {nm} must be positive (got {v})"));
+        }
+    }
+    let (hx, hy) = (w * 0.5, d * 0.5);
+    let outer = vec![(-hx - t, -hy - t), (hx + t, -hy - t), (hx + t, hy + t), (-hx - t, hy + t)];
+    let inner = vec![(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)];
+    let mut ring = forma_core::curves::make_extrude_2d_with_holes(&outer, &[inner], 0.0, h, op_id)?;
+    if openings.is_empty() {
+        return Ok(ring);
+    }
+    let mut cutter = PolyMesh::new();
+    let mut boxes: Vec<Aabb> = Vec::new();
+    for (i, (side, off, z0, ow, oh)) in openings.iter().enumerate() {
+        let (side, off, z0, ow, oh) = (side.to_lowercase(), *off, *z0, *ow, *oh);
+        if !(ow > 1e-6 && oh > 1e-6 && z0 >= 0.0 && off.is_finite()) {
+            return Err(format!("opening {i}: width/height must be positive and z0 >= 0"));
+        }
+        if z0 + oh > h + 1e-9 {
+            return Err(format!("opening {i}: top z0+height={:.3} exceeds room height {h}", z0 + oh));
+        }
+        let along_half = match side.as_str() {
+            "n" | "north" | "s" | "south" | "+y" | "-y" => hx,
+            "e" | "east" | "w" | "west" | "+x" | "-x" => hy,
+            other => return Err(format!("opening {i}: unknown side '{other}' (n|s|e|w)")),
+        };
+        if off.abs() + ow * 0.5 > along_half + 1e-9 {
+            return Err(format!(
+                "opening {i}: |offset|+width/2={:.3} exceeds half wall length {along_half:.3}",
+                off.abs() + ow * 0.5
+            ));
+        }
+        // Doors (z0≈0) and full-height openings overshoot floor/top to avoid coplanar grazing caps.
+        let zb = if z0 <= 1e-9 { -0.05 } else { z0 };
+        let zt = if z0 + oh >= h - 1e-9 { h + 0.05 } else { z0 + oh };
+        let depth = t + 0.2;
+        let (sx, sy, c) = match side.as_str() {
+            "n" | "north" | "+y" => (ow, depth, Vec3::new(off, hy + t * 0.5, 0.0)),
+            "s" | "south" | "-y" => (ow, depth, Vec3::new(off, -hy - t * 0.5, 0.0)),
+            "e" | "east" | "+x" => (depth, ow, Vec3::new(hx + t * 0.5, off, 0.0)),
+            _ => (depth, ow, Vec3::new(-hx - t * 0.5, off, 0.0)),
+        };
+        let mut b = forma_core::primitives::make_box(sx, sy, zt - zb, op_id);
+        b.translate(Vec3::new(c.x, c.y, (zb + zt) * 0.5));
+        let bb = b.aabb();
+        if cutter.faces.is_empty() {
+            cutter = b;
+        } else if boxes.iter().any(|o| o.overlaps(&bb, 1e-6)) {
+            cutter = forma_core::boolean::boolean_op(&cutter, &b, BoolOp::Union, None, op_id)?;
+        } else {
+            cutter.append_mesh(&b);
+        }
+        boxes.push(bb);
+    }
+    ring = forma_core::boolean::boolean_op(&ring, &cutter, BoolOp::Difference, None, op_id)?;
+    Ok(ring)
 }
 
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {

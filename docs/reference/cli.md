@@ -34,6 +34,7 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
 | `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). |
 | `--draw <path.svg>` | None | Yes | Yes | Emit 3-view orthographic SVG engineering drawing. |
+| `--photo <path.png\|.jpg\|.exr>` | None | Yes | Yes | Photoreal still of ALL parts path-traced by headless Blender Cycles (or EEVEE), using the script's `camera()`/`light()`/`env()`/`render()` staging (no camera: auto 3/4 view). Needs Blender 4.2+. See [How to render photoreal interiors](../how-to/interior-photo.md). |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. |
 
 ## `render`, `draw`, and `spec` options
@@ -50,7 +51,7 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 
 ### `spec`
 
-- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene>] [--gbnf]` (also accepts topic as a positional argument, e.g. `forma spec deform`).
+- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene|render>] [--gbnf]` (also accepts topic as a positional argument, e.g. `forma spec deform`).
 
 ## Exit codes
 
@@ -65,7 +66,9 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 
 | Variable | Surface | Default | Effect |
 | --- | --- | --- | --- |
-| `BLENDER_BIN` | Native `forma`/`forma-mcp` and Node `forma-3d`/`forma-3d-mcp` | `blender` on `PATH` (or macOS `/Applications/Blender.app/Contents/MacOS/Blender`) | Path to local Blender binary invoked when exporting `.blend`. |
+| `BLENDER_BIN` | Native `forma`/`forma-mcp` and Node `forma-3d`/`forma-3d-mcp` | `blender` on `PATH` (or macOS `/Applications/Blender.app/Contents/MacOS/Blender`) | Path to local Blender binary invoked when exporting `.blend` or rendering `--photo` / MCP `photo`. |
+| `FORMA_RENDER_TIMEOUT_SECS` | Same as `BLENDER_BIN` | `900` | Timeout for one `--photo` / `photo` render (`BLENDER_TIMEOUT_SECS` still governs `.blend` export). |
+| `FORMA_RENDER_DEVICE` | Same as `BLENDER_BIN` | GPU when available (OptiX, CUDA, HIP, Metal, oneAPI) | Set to `cpu` to force Cycles CPU rendering. |
 | `FORMA_BIN` | `sandbox/forma.py` | Auto-discovered | Explicit path to static `forma` binary in air-gapped Python sandboxes. |
 
 ## Native vs WASM parity matrix
