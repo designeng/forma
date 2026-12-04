@@ -125,14 +125,14 @@ fn staging_calls_populate_scene_and_observation() {
         obs.text
     );
     let st = &s.staging;
-    let wide = &st.cameras["wide"];
+    let wide = st.camera("wide").unwrap();
     assert!((wide.lens_mm() - 20.0).abs() < 1e-9);
-    assert_eq!(st.cameras["detail"].hfov_deg, 40.0);
-    assert_eq!(st.cameras["detail"].shift, [0.0, 0.1]);
-    let bulb = &st.lights["point_1"];
+    assert_eq!(st.camera("detail").unwrap().hfov_deg, 40.0);
+    assert_eq!(st.camera("detail").unwrap().shift, [0.0, 0.1]);
+    let bulb = st.light("point_1").unwrap();
     assert!(bulb.color[0] > bulb.color[2], "2700 K is warm: {:?}", bulb.color);
-    assert!(matches!(st.lights["window"].kind, LightKind::Area { size_x, size_y } if size_x == 1.6 && size_y == 1.2));
-    assert!(matches!(st.lights["sun_1"].kind, LightKind::Sun { .. }));
+    assert!(matches!(st.light("window").unwrap().kind, LightKind::Area { size_x, size_y } if size_x == 1.6 && size_y == 1.2));
+    assert!(matches!(st.light("sun_1").unwrap().kind, LightKind::Sun { .. }));
     assert!(matches!(st.environment, Some(Environment::Sky { sun_azimuth, .. }) if sun_azimuth == 250.0));
     assert_eq!(st.render.look, "high_contrast");
     assert_eq!(st.render.camera.as_deref(), Some("wide"));
@@ -183,7 +183,7 @@ fn staging_is_transactional_and_deletable() {
     eval(&mut s, "del(\"point_1\")\ndel(\"main\")").unwrap();
     assert!(s.staging.lights.is_empty() && s.staging.cameras.is_empty());
     eval(&mut s, "rollback(\"lit\")").unwrap();
-    assert!(s.staging.lights.contains_key("point_1") && s.staging.cameras.contains_key("main"));
+    assert!(s.staging.light("point_1").is_some() && s.staging.camera("main").is_some());
     eval(&mut s, "env(\"none\")").unwrap();
     assert!(s.staging.environment.is_none());
     s.undo().unwrap();

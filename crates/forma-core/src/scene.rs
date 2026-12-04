@@ -150,8 +150,9 @@ pub struct Scene {
     pub unit: Unit,
     /// Cameras, lights, world environment, and photoreal render settings (snapshotted with geometry).
     pub staging: Staging,
-    /// Image texture store referenced by `Material::textures` (key -> encoded PNG/JPEG bytes).
-    pub textures: BTreeMap<String, Arc<[u8]>>,
+    /// Image texture store referenced by `Material::textures`: `(key, encoded PNG/JPEG bytes)`.
+    /// A short list (a scene uses a handful of maps), kept as a `Vec` to avoid B-tree code bloat.
+    pub textures: Vec<(String, Arc<[u8]>)>,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
@@ -184,7 +185,7 @@ impl Scene {
             last_exported_rev: None,
             unit: Unit::default(),
             staging: Staging::default(),
-            textures: BTreeMap::new(),
+            textures: Vec::new(),
             strict_manifold: false,
             allow_fs_import: true,
             fs_import_root: None,
@@ -304,11 +305,16 @@ impl Scene {
         Ok(canon)
     }
 
+    /// Encoded bytes of a stored texture.
+    pub fn texture(&self, key: &str) -> Option<&[u8]> {
+        self.textures.iter().find(|(k, _)| k == key).map(|(_, b)| b.as_ref())
+    }
+
     /// Load a PNG/JPEG texture (uploaded asset key or file path) into the texture store and
     /// return its store key. Repeated loads of the same key are free.
     pub fn load_texture(&mut self, path_or_key: &str) -> Result<String, String> {
         const MAX_TEXTURE_BYTES: usize = 64 << 20;
-        if self.textures.contains_key(path_or_key) {
+        if self.texture(path_or_key).is_some() {
             return Ok(path_or_key.to_string());
         }
         let bytes = if let Some(b) = self.assets.get(path_or_key) {
@@ -324,7 +330,7 @@ impl Scene {
         if crate::export::texture_mime(&bytes).is_none() {
             return Err(format!("texture '{path_or_key}' must be a PNG or JPEG image"));
         }
-        self.textures.insert(path_or_key.to_string(), Arc::from(bytes));
+        self.textures.push((path_or_key.to_string(), Arc::from(bytes)));
         Ok(path_or_key.to_string())
     }
 

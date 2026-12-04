@@ -139,9 +139,12 @@ pub fn texture_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Scene texture store: `(key, encoded PNG/JPEG bytes)` pairs (see `Scene::textures`).
+pub type TextureStore = [(String, std::sync::Arc<[u8]>)];
+
 /// Embeds texture-store images into the GLB binary chunk once per key and hands out glTF texture indices.
 struct GltfTextureRegistry<'a> {
-    store: Option<&'a std::collections::BTreeMap<String, std::sync::Arc<[u8]>>>,
+    store: Option<&'a TextureStore>,
     by_key: std::collections::HashMap<String, usize>,
     images: Vec<serde_json::Value>,
     textures: Vec<serde_json::Value>,
@@ -152,7 +155,7 @@ impl GltfTextureRegistry<'_> {
         if let Some(&i) = self.by_key.get(key) {
             return Some(i);
         }
-        let bytes = self.store?.get(key)?;
+        let bytes = &self.store?.iter().find(|(k, _)| k == key)?.1;
         let mime = texture_mime(bytes)?;
         while bin.len() % 4 != 0 {
             bin.push(0);
@@ -703,7 +706,7 @@ pub struct GlbSceneExtras<'a> {
     /// and lossless root `extras.forma_staging`).
     pub staging: Option<&'a crate::staging::Staging>,
     /// Texture store resolving `Material::textures` keys to embedded PNG/JPEG images.
-    pub textures: Option<&'a std::collections::BTreeMap<String, std::sync::Arc<[u8]>>>,
+    pub textures: Option<&'a TextureStore>,
 }
 
 /// [`write_scene_glb_bytes_with_options`] plus staging (cameras/lights/world) and embedded textures.

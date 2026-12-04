@@ -9,7 +9,6 @@
 
 use crate::math::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Default horizontal field of view (degrees): ~24 mm lens on a 36 mm full-frame sensor,
 /// the usual starting point for interior photography.
@@ -126,12 +125,15 @@ impl Default for RenderSettings {
 }
 
 /// All staging state for a scene. Cheap to clone (tiny metadata).
+///
+/// Cameras and lights are small ordered lists (definition order) rather than maps: a scene
+/// holds a handful of each, and `Vec` avoids instantiating B-tree code per element type.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Staging {
-    pub cameras: BTreeMap<String, Camera>,
-    /// Camera definition order (the last defined camera is the default render camera).
-    pub camera_order: Vec<String>,
-    pub lights: BTreeMap<String, Light>,
+    /// Cameras in definition order (the last one is the default render camera).
+    pub cameras: Vec<(String, Camera)>,
+    /// Lights in definition order.
+    pub lights: Vec<(String, Light)>,
     pub environment: Option<Environment>,
     pub render: RenderSettings,
 }
@@ -141,30 +143,45 @@ impl Staging {
         self.cameras.is_empty() && self.lights.is_empty() && self.environment.is_none() && self.render == RenderSettings::default()
     }
 
-    pub fn set_camera(&mut self, name: impl Into<String>, cam: Camera) {
-        let name = name.into();
-        self.camera_order.retain(|n| n != &name);
-        self.camera_order.push(name.clone());
-        self.cameras.insert(name, cam);
+    pub fn camera(&self, name: &str) -> Option<&Camera> {
+        self.cameras.iter().find(|(n, _)| n == name).map(|(_, c)| c)
     }
 
-    pub fn remove(&mut self, name: &str) -> bool {
-        let cam = self.cameras.remove(name).is_some();
-        if cam {
-            self.camera_order.retain(|n| n != name);
+    pub fn light(&self, name: &str) -> Option<&Light> {
+        self.lights.iter().find(|(n, _)| n == name).map(|(_, l)| l)
+    }
+
+    /// Define or redefine a camera; it becomes the most recent (default render) camera.
+    pub fn set_camera(&mut self, name: impl Into<String>, cam: Camera) {
+        let name = name.into();
+        self.cameras.retain(|(n, _)| n != &name);
+        self.cameras.push((name, cam));
+    }
+
+    /// Define a light, or replace an existing light of the same name in place.
+    pub fn set_light(&mut self, name: impl Into<String>, light: Light) {
+        let name = name.into();
+        match self.lights.iter_mut().find(|(n, _)| n == &name) {
+            Some(slot) => slot.1 = light,
+            None => self.lights.push((name, light)),
         }
-        let light = self.lights.remove(name).is_some();
-        cam || light
+    }
+
+    /// Remove a camera or light by name; returns whether anything was removed.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.cameras.len() + self.lights.len();
+        self.cameras.retain(|(n, _)| n != name);
+        self.lights.retain(|(n, _)| n != name);
+        self.cameras.len() + self.lights.len() != before
     }
 
     /// The camera a photo render uses: `render.camera` if set, else the last defined camera.
     pub fn active_camera(&self) -> Option<(&str, &Camera)> {
-        let name = self
-            .render
-            .camera
-            .as_deref()
-            .or_else(|| self.camera_order.last().map(String::as_str))?;
-        self.cameras.get_key_value(name).map(|(k, v)| (k.as_str(), v))
+        let found = match self.render.camera.as_deref() {
+            Some(want) => self.cameras.iter().find(|(n, _)| n == want),
+            None => self.cameras.last(),
+        };
+        found.map(|(n, c)| (n.as_str(), c))
     }
 
     /// One-line compact summary for observations (empty when nothing is staged).
@@ -178,20 +195,26 @@ impl Staging {
             s.push_str(&format!(" cams={} (active={active})", self.cameras.len()));
         }
         if !self.lights.is_empty() {
-            let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-            for l in self.lights.values() {
-                *kinds.entry(l.kind.name()).or_default() += 1;
+            s.push_str(&format!(" lights={} [", self.lights.len()));
+            let mut first = true;
+            for kind in ["area", "point", "spot", "sun"] {
+                let n = self.lights.iter().filter(|(_, l)| l.kind.name() == kind).count();
+                if n > 0 {
+                    if !first {
+                        s.push(' ');
+                    }
+                    first = false;
+                    s.push_str(&format!("{kind}:{n}"));
+                }
             }
-            let k: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}:{n}")).collect();
-            s.push_str(&format!(" lights={} [{}]", self.lights.len(), k.join(" ")));
+            s.push(']');
         }
         if let Some(env) = &self.environment {
-            let e = match env {
-                Environment::Sky { sun_elevation, .. } => format!("sky(sun_elev={sun_elevation:.0})"),
-                Environment::Color { .. } => "color".to_string(),
-                Environment::Hdri { .. } => "hdri".to_string(),
-            };
-            s.push_str(&format!(" env={e}"));
+            match env {
+                Environment::Sky { sun_elevation, .. } => s.push_str(&format!(" env=sky(sun_elev={sun_elevation:.0})")),
+                Environment::Color { .. } => s.push_str(" env=color"),
+                Environment::Hdri { .. } => s.push_str(" env=hdri"),
+            }
         }
         let r = &self.render;
         s.push_str(&format!(" render={} {}x{} spp={}", r.engine, r.width, r.height, r.samples));
@@ -201,46 +224,50 @@ impl Staging {
     /// Lossless JSON for `extras.forma_staging`, with positions converted to metres (Z-up,
     /// identical to Blender world space after glTF import).
     pub fn to_extras_json(&self, meters_per_unit: f64) -> serde_json::Value {
+        use serde_json::{json, Map, Value};
         let k = meters_per_unit;
-        let v3 = |p: Vec3| serde_json::json!([p.x * k, p.y * k, p.z * k]);
-        let cams: serde_json::Map<String, serde_json::Value> = self
-            .cameras
-            .iter()
-            .map(|(n, c)| {
-                (
-                    n.clone(),
-                    serde_json::json!({
-                        "pos": v3(c.pos), "target": v3(c.target),
-                        "hfov_deg": c.hfov_deg, "lens_mm": c.lens_mm(), "shift": c.shift,
-                    }),
-                )
-            })
-            .collect();
-        let lights: serde_json::Map<String, serde_json::Value> = self
-            .lights
-            .iter()
-            .map(|(n, l)| {
-                let mut o = serde_json::json!({
-                    "kind": l.kind.name(), "pos": v3(l.pos), "target": v3(l.target),
-                    "color": l.color, "power": l.power,
-                });
-                match l.kind {
-                    LightKind::Point { radius } => o["radius"] = serde_json::json!(radius * k),
-                    LightKind::Spot { radius, angle_deg, blend } => {
-                        o["radius"] = serde_json::json!(radius * k);
-                        o["angle_deg"] = serde_json::json!(angle_deg);
-                        o["blend"] = serde_json::json!(blend);
-                    }
-                    LightKind::Sun { angle_deg } => o["angle_deg"] = serde_json::json!(angle_deg),
-                    LightKind::Area { size_x, size_y } => {
-                        o["size"] = serde_json::json!([size_x * k, size_y * k]);
-                    }
-                }
-                (n.clone(), o)
-            })
-            .collect();
+        let v3 = |p: Vec3| json!([p.x * k, p.y * k, p.z * k]);
+        // Build maps by insertion (not `collect()`), which keeps serde_json's sort code out.
+        let mut cams = Map::new();
+        for (n, c) in &self.cameras {
+            cams.insert(
+                n.clone(),
+                json!({
+                    "pos": v3(c.pos), "target": v3(c.target),
+                    "hfov_deg": c.hfov_deg, "lens_mm": c.lens_mm(), "shift": c.shift,
+                }),
+            );
+        }
+        let mut lights = Map::new();
+        for (n, l) in &self.lights {
+            let mut o = Map::new();
+            o.insert("kind".into(), Value::from(l.kind.name()));
+            o.insert("pos".into(), v3(l.pos));
+            o.insert("target".into(), v3(l.target));
+            o.insert("color".into(), json!(l.color));
+            o.insert("power".into(), Value::from(l.power));
+            let (radius, angle, blend, size) = match l.kind {
+                LightKind::Point { radius } => (Some(radius), None, None, None),
+                LightKind::Spot { radius, angle_deg, blend } => (Some(radius), Some(angle_deg), Some(blend), None),
+                LightKind::Sun { angle_deg } => (None, Some(angle_deg), None, None),
+                LightKind::Area { size_x, size_y } => (None, None, None, Some([size_x * k, size_y * k])),
+            };
+            if let Some(r) = radius {
+                o.insert("radius".into(), Value::from(r * k));
+            }
+            if let Some(a) = angle {
+                o.insert("angle_deg".into(), Value::from(a));
+            }
+            if let Some(b) = blend {
+                o.insert("blend".into(), Value::from(b));
+            }
+            if let Some(sz) = size {
+                o.insert("size".into(), json!(sz));
+            }
+            lights.insert(n.clone(), Value::Object(o));
+        }
         let active = self.active_camera().map(|(n, _)| n.to_string());
-        serde_json::json!({
+        json!({
             "version": 1,
             "cameras": cams,
             "active_camera": active,
@@ -349,8 +376,7 @@ pub(crate) fn gltf_staging_nodes(staging: &Staging, yup: bool, k: f64) -> GltfSt
     let aspect = staging.render.width.max(1) as f64 / staging.render.height.max(1) as f64;
     let mut out = GltfStagingNodes { nodes: Vec::new(), cameras: Vec::new(), lights: Vec::new() };
 
-    for name in &staging.camera_order {
-        let Some(c) = staging.cameras.get(name) else { continue };
+    for (name, c) in &staging.cameras {
         let hfov = c.hfov_deg.to_radians();
         let yfov = 2.0 * ((hfov * 0.5).tan() / aspect).atan();
         let ci = out.cameras.len();

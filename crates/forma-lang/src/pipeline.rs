@@ -1534,13 +1534,13 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: target must differ from pos"));
                 }
                 let lkind = match kind.as_str() {
-                    "point" => LightKind::Point { radius: kw.get("radius").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.05).max(0.0) },
+                    "point" => LightKind::Point { radius: kw_num(&kw, &["radius"], &ctx)?.unwrap_or(0.05).max(0.0) },
                     "spot" => LightKind::Spot {
-                        radius: kw.get("radius").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.03).max(0.0),
-                        angle_deg: kw.get("angle").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0).clamp(1.0, 180.0),
-                        blend: kw.get("blend").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.15).clamp(0.0, 1.0),
+                        radius: kw_num(&kw, &["radius"], &ctx)?.unwrap_or(0.03).max(0.0),
+                        angle_deg: kw_num(&kw, &["angle"], &ctx)?.unwrap_or(45.0).clamp(1.0, 180.0),
+                        blend: kw_num(&kw, &["blend"], &ctx)?.unwrap_or(0.15).clamp(0.0, 1.0),
                     },
-                    "sun" => LightKind::Sun { angle_deg: kw.get("angle").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.53).clamp(0.0, 90.0) },
+                    "sun" => LightKind::Sun { angle_deg: kw_num(&kw, &["angle"], &ctx)?.unwrap_or(0.53).clamp(0.0, 90.0) },
                     "area" => {
                         let (sx, sy) = match kw.get("size") {
                             None => (1.0, 1.0),
@@ -1572,11 +1572,11 @@ impl<'a> Parser<'a> {
                 let lname = match kw.get("name") {
                     Some(v) => v.as_str(&ctx)?.to_string(),
                     None => {
-                        let n = self.scene.staging.lights.keys().filter(|k| k.starts_with(&format!("{kind}_"))).count();
+                        let n = self.scene.staging.lights.iter().filter(|(k, _)| k.starts_with(&format!("{kind}_"))).count();
                         format!("{kind}_{}", n + 1)
                     }
                 };
-                self.scene.staging.lights.insert(lname, forma_core::Light { kind: lkind, pos: lpos, target, color, power });
+                self.scene.staging.set_light(lname, forma_core::Light { kind: lkind, pos: lpos, target, color, power });
                 return Ok(Val::Bool(true));
             }
             "env" => {
@@ -1584,14 +1584,14 @@ impl<'a> Parser<'a> {
                 let kind = kw.get("kind").or_else(|| kw.get("type")).or_else(|| pos.first()).map(|v| v.as_str(&ctx)).transpose()?
                     .unwrap_or(if kw.contains_key("hdri") || kw.contains_key("path") { "hdri" } else if kw.contains_key("color") { "color" } else { "sky" })
                     .to_lowercase();
-                let strength = kw.get("strength").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let strength = kw_num(&kw, &["strength"], &ctx)?.unwrap_or(1.0);
                 if !(strength.is_finite() && strength >= 0.0) {
                     return Err(format!("{ctx}: strength must be >= 0"));
                 }
                 let env = match kind.as_str() {
                     "sky" => Environment::Sky {
-                        sun_elevation: kw.get("sun_elev").or_else(|| kw.get("elevation")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0).clamp(-10.0, 90.0),
-                        sun_azimuth: kw.get("sun_azimuth").or_else(|| kw.get("azimuth")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(135.0),
+                        sun_elevation: kw_num(&kw, &["sun_elev", "elevation"], &ctx)?.unwrap_or(35.0).clamp(-10.0, 90.0),
+                        sun_azimuth: kw_num(&kw, &["sun_azimuth", "azimuth"], &ctx)?.unwrap_or(135.0),
                         strength,
                         sun_disc: kw.get("sun_disc").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true),
                     },
@@ -1611,7 +1611,7 @@ impl<'a> Parser<'a> {
                         Environment::Hdri {
                             path: resolved,
                             strength,
-                            rotation_deg: kw.get("rotation").or_else(|| kw.get("rot")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                            rotation_deg: kw_num(&kw, &["rotation", "rot"], &ctx)?.unwrap_or(0.0),
                         }
                     }
                     "none" | "off" => {
@@ -1657,8 +1657,8 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(v) = kw.get("camera") {
                     let c = v.as_str(&ctx)?;
-                    if !self.scene.staging.cameras.contains_key(c) {
-                        let known: Vec<&str> = self.scene.staging.cameras.keys().map(String::as_str).collect();
+                    if self.scene.staging.camera(c).is_none() {
+                        let known: Vec<&str> = self.scene.staging.cameras.iter().map(|(n, _)| n.as_str()).collect();
                         return Err(format!("{ctx}: unknown camera '{c}' (cameras: {})", if known.is_empty() { "none".to_string() } else { known.join(", ") }));
                     }
                     r.camera = Some(c.to_string());
@@ -2680,6 +2680,18 @@ impl<'a> Parser<'a> {
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'{}", unknown_name_hint(op_name, PIPE_OP_NAMES))),
         }
     }
+}
+
+/// First present keyword among `keys` as a number (`None` when absent). Shared, non-inlined
+/// helper so staging calls do not each expand their own `get/map/transpose` chains.
+#[inline(never)]
+fn kw_num(kw: &HashMap<String, Val>, keys: &[&str], ctx: &str) -> Result<Option<f64>, String> {
+    for k in keys {
+        if let Some(v) = kw.get(*k) {
+            return v.as_num(ctx).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// Interior wall ring: inner footprint `w` × `d` centred on the origin, walls `t` thick from
