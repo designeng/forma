@@ -1,7 +1,7 @@
 //! forma: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [--photo PNG|JPG] [file|-]
 //!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
@@ -24,7 +24,7 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--photo PNG|JPG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            forma lint [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
@@ -41,6 +41,8 @@ fn print_help() {
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
+           --photo PNG|JPG       Photoreal still of ALL parts via headless Blender Cycles, using the script's\n\
+                                 camera()/light()/env()/render() staging (`forma spec --topic render`)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
@@ -250,6 +252,7 @@ fn main() {
     let mut out_path: Option<PathBuf> = None;
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
+    let mut photo_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut in_file: Option<String> = None;
@@ -364,6 +367,14 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            "--photo" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --photo requires a .png/.jpg path");
+                    process::exit(2);
+                }
+                photo_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             arg if arg.starts_with('-') && arg != "-" => {
                 eprintln!("ERR: unknown flag '{arg}'. Run `forma --help`.");
                 process::exit(2);
@@ -418,6 +429,16 @@ fn main() {
         Ok(obs) => {
             let total_objs = scene.part_names().len() + scene.total_instance_count();
             let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
+            let mut photo_summary: Option<String> = None;
+            if let Some(ref photo) = photo_path {
+                match scene.render_photo(photo) {
+                    Ok(sum) => photo_summary = Some(format!("photo: {} {sum}", photo.display())),
+                    Err(e) => {
+                        eprintln!("ERR: photo render failed: {e}");
+                        process::exit(1);
+                    }
+                }
+            }
             if !export_scene && wrote_any && total_objs > 1 {
                 let last = scene.last_part_name().unwrap_or("last");
                 eprintln!(
@@ -498,6 +519,9 @@ fn main() {
                 }
             } else {
                 println!("{}", obs.text);
+                if let Some(ref p) = photo_summary {
+                    println!("{p}");
+                }
                 if let Some(rep) = lint_report {
                     if let Some(crit) = rep.critique_text() {
                         println!("{crit}");

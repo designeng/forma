@@ -114,7 +114,7 @@ fn build_gltf_material(
 
 fn gltf_material_dedup_key(mat: &Material) -> String {
     format!(
-        "{}:{:?}:{}:{}:{:?}:{}:{}:{}:{}",
+        "{}:{:?}:{}:{}:{:?}:{}:{}:{}:{}:{:?}",
         mat.name,
         mat.color,
         mat.metallic,
@@ -124,7 +124,73 @@ fn gltf_material_dedup_key(mat: &Material) -> String {
         mat.transmission,
         mat.ior,
         mat.double_sided,
+        mat.textures,
     )
+}
+
+/// Sniff the MIME type of an encoded texture image (glTF core only allows PNG and JPEG).
+pub fn texture_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+/// Embeds texture-store images into the GLB binary chunk once per key and hands out glTF texture indices.
+struct GltfTextureRegistry<'a> {
+    store: Option<&'a std::collections::BTreeMap<String, std::sync::Arc<Vec<u8>>>>,
+    by_key: std::collections::HashMap<String, usize>,
+    images: Vec<serde_json::Value>,
+    textures: Vec<serde_json::Value>,
+}
+
+impl GltfTextureRegistry<'_> {
+    fn texture_index(&mut self, key: &str, bin: &mut Vec<u8>, bviews: &mut Vec<serde_json::Value>) -> Option<usize> {
+        if let Some(&i) = self.by_key.get(key) {
+            return Some(i);
+        }
+        let bytes = self.store?.get(key)?;
+        let mime = texture_mime(bytes)?;
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let off = bin.len();
+        bin.extend_from_slice(bytes);
+        let bv = bviews.len();
+        bviews.push(serde_json::json!({"buffer": 0, "byteOffset": off, "byteLength": bytes.len()}));
+        let img = self.images.len();
+        let name = std::path::Path::new(key)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(key)
+            .to_string();
+        self.images.push(serde_json::json!({"name": name, "mimeType": mime, "bufferView": bv}));
+        let ti = self.textures.len();
+        // Sampler 0: trilinear + REPEAT (tiling world-scale UVs).
+        self.textures.push(serde_json::json!({"sampler": 0, "source": img}));
+        self.by_key.insert(key.to_string(), ti);
+        Some(ti)
+    }
+
+    /// Attach texture maps of `mat` to a glTF material JSON object built by `build_gltf_material`.
+    fn attach(&mut self, mat: &Material, obj: &mut serde_json::Value, bin: &mut Vec<u8>, bviews: &mut Vec<serde_json::Value>) {
+        let Some(tex) = mat.textures.as_ref() else { return };
+        if let Some(i) = tex.base_color.as_deref().and_then(|k| self.texture_index(k, bin, bviews)) {
+            obj["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({"index": i});
+        }
+        if let Some(i) = tex.roughness.as_deref().and_then(|k| self.texture_index(k, bin, bviews)) {
+            // glTF reads roughness from G and metallic from B; a grayscale map therefore needs
+            // roughnessFactor=1 and keeps metallicFactor as the material's scalar metallic.
+            obj["pbrMetallicRoughness"]["metallicRoughnessTexture"] = serde_json::json!({"index": i});
+            obj["pbrMetallicRoughness"]["roughnessFactor"] = serde_json::json!(1.0);
+        }
+        if let Some(i) = tex.normal.as_deref().and_then(|k| self.texture_index(k, bin, bviews)) {
+            obj["normalTexture"] = serde_json::json!({"index": i, "scale": tex.normal_strength});
+        }
+    }
 }
 
 /// Compute deterministic triplanar box UV coordinates for vertex `p` on a face with normal `n`.
@@ -140,6 +206,25 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
     } else {
         [p.x as f32, p.z as f32]
     }
+}
+
+/// World-scale, non-mirrored box projection: each face is projected onto the plane of its
+/// dominant normal axis, with `v` running up +Z on walls, so tiling textures (planks, plaster,
+/// tiles) keep one repeat per `tile_m` metres on every face. `p` is already in metres.
+#[inline]
+fn world_box_uv(p: Vec3, n: Vec3, tile_m: f64) -> [f32; 2] {
+    let inv = 1.0 / tile_m.max(1e-6);
+    let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+    let (u, v) = if az >= ax && az >= ay {
+        if n.z >= 0.0 { (p.x, p.y) } else { (p.x, -p.y) }
+    } else if ax >= ay {
+        if n.x >= 0.0 { (p.y, p.z) } else { (-p.y, p.z) }
+    } else if n.y >= 0.0 {
+        (-p.x, p.z)
+    } else {
+        (p.x, p.z)
+    };
+    [(u * inv) as f32, (v * inv) as f32]
 }
 
 #[inline]
@@ -194,6 +279,20 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     let has_mats = !mesh.materials.is_empty();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let mut group_has_uvs = vec![false; num_groups];
+    // Textured materials always need TEXCOORD_0; faces without explicit UVs get world box UVs.
+    let group_tile_m: Vec<Option<f64>> = (0..num_groups)
+        .map(|gid| {
+            mesh.materials
+                .get(gid)
+                .and_then(|m| m.textures.as_ref())
+                .map(|t| (t.tile_m as f64).max(1e-6))
+        })
+        .collect();
+    for (gid, tile) in group_tile_m.iter().enumerate() {
+        if tile.is_some() {
+            group_has_uvs[gid] = true;
+        }
+    }
     for f in &mesh.faces {
         if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
             let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
@@ -264,6 +363,8 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                             if u[0].is_finite() { u[0] } else { 0.0 },
                             if u[1].is_finite() { u[1] } else { 0.0 },
                         ]
+                    } else if let Some(tile_m) = group_tile_m[gid] {
+                        world_box_uv(v, proj_n, tile_m)
                     } else {
                         triplanar_uv(v, proj_n)
                     };
@@ -561,6 +662,26 @@ pub fn write_scene_glb_bytes_with_options(
     unit: Unit,
     opts: crate::instancing::GlbSceneOptions,
 ) -> Result<Vec<u8>, String> {
+    write_scene_glb_bytes_staged(nodes, unit, opts, GlbSceneExtras::default())
+}
+
+/// Scene-level additions to a `.glb` export beyond part geometry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlbSceneExtras<'a> {
+    /// Cameras, lights, environment & render settings (glTF cameras, `KHR_lights_punctual`,
+    /// and lossless root `extras.forma_staging`).
+    pub staging: Option<&'a crate::staging::Staging>,
+    /// Texture store resolving `Material::textures` keys to embedded PNG/JPEG images.
+    pub textures: Option<&'a std::collections::BTreeMap<String, std::sync::Arc<Vec<u8>>>>,
+}
+
+/// [`write_scene_glb_bytes_with_options`] plus staging (cameras/lights/world) and embedded textures.
+pub fn write_scene_glb_bytes_staged(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+    extras: GlbSceneExtras<'_>,
+) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -610,6 +731,12 @@ pub fn write_scene_glb_bytes_with_options(
     let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
     let mut mat_dedup: HashMap<String, usize> = HashMap::new();
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
+    let mut tex_reg = GltfTextureRegistry {
+        store: extras.textures,
+        by_key: HashMap::new(),
+        images: Vec::new(),
+        textures: Vec::new(),
+    };
     let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
     let mut proto_to_gltf_mesh: Vec<Option<usize>> = vec![None; prototypes.len()];
 
@@ -679,7 +806,9 @@ pub fn write_scene_glb_bytes_with_options(
                 let key = gltf_material_dedup_key(mat);
                 let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                     let idx = gltf_materials.len();
-                    gltf_materials.push(build_gltf_material(mat, &mut used_extensions));
+                    let mut obj = build_gltf_material(mat, &mut used_extensions);
+                    tex_reg.attach(mat, &mut obj, &mut bin, &mut bviews);
+                    gltf_materials.push(obj);
                     idx
                 });
                 prim["material"] = serde_json::json!(mslot);
@@ -973,6 +1102,18 @@ pub fn write_scene_glb_bytes_with_options(
     if gltf_nodes.is_empty() || root_node_indices.is_empty() {
         return Err("scene had no non-empty meshes to export".into());
     }
+
+    let mut gltf_cameras: Vec<serde_json::Value> = Vec::new();
+    let mut gltf_lights: Vec<serde_json::Value> = Vec::new();
+    if let Some(staging) = extras.staging {
+        let st = crate::staging::gltf_staging_nodes(staging, opts.yup, k);
+        for node in st.nodes {
+            root_node_indices.push(gltf_nodes.len());
+            gltf_nodes.push(node);
+        }
+        gltf_cameras = st.cameras;
+        gltf_lights = st.lights;
+    }
     while bin.len() % 4 != 0 { bin.push(0); }
 
     let mut root = serde_json::json!({
@@ -987,6 +1128,24 @@ pub fn write_scene_glb_bytes_with_options(
     });
     if !gltf_materials.is_empty() {
         root["materials"] = serde_json::json!(gltf_materials);
+    }
+    if !tex_reg.textures.is_empty() {
+        root["images"] = serde_json::json!(tex_reg.images);
+        root["textures"] = serde_json::json!(tex_reg.textures);
+        // 9729 LINEAR, 9987 LINEAR_MIPMAP_LINEAR, 10497 REPEAT
+        root["samplers"] = serde_json::json!([{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}]);
+    }
+    if !gltf_cameras.is_empty() {
+        root["cameras"] = serde_json::json!(gltf_cameras);
+    }
+    if !gltf_lights.is_empty() {
+        used_extensions.insert("KHR_lights_punctual");
+        root["extensions"] = serde_json::json!({"KHR_lights_punctual": {"lights": gltf_lights}});
+    }
+    if let Some(staging) = extras.staging {
+        if !staging.is_empty() {
+            root["extras"] = serde_json::json!({"forma_staging": staging.to_extras_json(k)});
+        }
     }
     if used_gpu_instancing {
         used_extensions.insert("EXT_mesh_gpu_instancing");
@@ -1635,7 +1794,6 @@ pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: Unit) -> Re
 /// `/Applications/Blender.app/Contents/MacOS/Blender`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
-    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1671,6 +1829,30 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
         abs_out.to_string_lossy()
     );
 
+    let res = run_blender(
+        &["--python-expr".to_string(), py],
+        blender_timeout_secs("BLENDER_TIMEOUT_SECS", 60),
+        ".blend export",
+    );
+    let _ = std::fs::remove_file(&tmp_glb);
+    res.map(|_| ())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn blender_timeout_secs(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+        .clamp(5, 7200)
+}
+
+/// Run Blender headless (`--background --factory-startup <args>`), locating it via `BLENDER_BIN`,
+/// then `blender` on `PATH`, then the macOS app bundle. Returns captured stdout on success.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_blender(args: &[String], timeout_secs: u64, what: &str) -> Result<String, String> {
+    use std::process::Command;
+
     let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
         Ok(v) if !v.trim().is_empty() => vec![v],
         _ => {
@@ -1687,87 +1869,142 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
             }
         }
     };
-
-    let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60)
-        .clamp(5, 600);
     let timeout = std::time::Duration::from_secs(timeout_secs);
 
     let mut last_not_found = false;
     let mut result = None;
     for bin in &candidates {
         match Command::new(bin)
-            .args(["--background", "--factory-startup", "--python-expr", &py])
+            .args(["--background", "--factory-startup"])
+            .args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
         {
             Ok(mut child) => {
+                // Drain pipes on threads so chatty renders cannot dead-lock on a full pipe buffer.
+                let mut so = child.stdout.take();
+                let mut se = child.stderr.take();
+                let t_out = std::thread::spawn(move || {
+                    let mut b = Vec::new();
+                    if let Some(p) = so.as_mut() {
+                        let _ = std::io::Read::read_to_end(p, &mut b);
+                    }
+                    b
+                });
+                let t_err = std::thread::spawn(move || {
+                    let mut b = Vec::new();
+                    if let Some(p) = se.as_mut() {
+                        let _ = std::io::Read::read_to_end(p, &mut b);
+                    }
+                    b
+                });
                 let start = std::time::Instant::now();
-                loop {
+                let status = loop {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
-                            let output = child.wait_with_output().map_err(|e| {
-                                let _ = std::fs::remove_file(&tmp_glb);
-                                format!("failed to read Blender bridge output ({bin}): {e}")
-                            })?;
-                            result = Some((bin.as_str(), output));
-                            break;
-                        }
+                        Ok(Some(st)) => break st,
                         Ok(None) => {
                             if start.elapsed() >= timeout {
                                 let _ = child.kill();
                                 let _ = child.wait();
-                                let _ = std::fs::remove_file(&tmp_glb);
-                                return Err(format!(
-                                    "Blender .blend export timed out after {timeout_secs}s ({bin})"
-                                ));
+                                return Err(format!("Blender {what} timed out after {timeout_secs}s ({bin})"));
                             }
                             std::thread::sleep(std::time::Duration::from_millis(25));
                         }
                         Err(e) => {
                             let _ = child.kill();
                             let _ = child.wait();
-                            let _ = std::fs::remove_file(&tmp_glb);
                             return Err(format!("failed waiting on Blender bridge ({bin}): {e}"));
                         }
                     }
-                }
+                };
+                let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
+                let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+                result = Some((bin.as_str(), status, stdout, stderr));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 last_not_found = true;
                 continue;
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_glb);
-                return Err(format!("failed to invoke Blender bridge ({bin}): {e}"));
-            }
+            Err(e) => return Err(format!("failed to invoke Blender bridge ({bin}): {e}")),
         }
     }
-    let _ = std::fs::remove_file(&tmp_glb);
 
-    let Some((bin, output)) = result else {
+    let Some((bin, status, stdout, stderr)) = result else {
         let tried = candidates.join(", ");
         let hint = if last_not_found {
             "install Blender or set BLENDER_BIN=/path/to/blender"
         } else {
             "set BLENDER_BIN=/path/to/blender"
         };
-        return Err(format!(
-            "Blender executable not found for .blend export (tried: {tried}; {hint})"
-        ));
+        return Err(format!("Blender executable not found for {what} (tried: {tried}; {hint})"));
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
-        return Err(format!("Blender .blend export failed ({bin}): {detail}"));
+    // Our bridge scripts print `FORMA_ERR: ...` before exiting non-zero.
+    if let Some(line) = stdout.lines().chain(stderr.lines()).find(|l| l.starts_with("FORMA_ERR:")) {
+        return Err(format!("Blender {what} failed ({bin}): {}", line.trim_start_matches("FORMA_ERR:").trim()));
     }
-    Ok(())
+    if !status.success() {
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        let tail: String = detail.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        return Err(format!("Blender {what} failed ({bin}): {tail}"));
+    }
+    Ok(stdout)
+}
+
+/// Blender Python script used by [`render_photo_from_glb_bytes`].
+#[cfg(not(target_arch = "wasm32"))]
+const BLENDER_PHOTO_SCRIPT: &str = include_str!("blender_photo.py");
+
+/// Path-trace a photoreal still of a staged `.glb` (cameras/lights/world in `extras.forma_staging`)
+/// with Blender Cycles (or EEVEE) headless, writing `out` (`.png`, `.jpg`/`.jpeg`, or `.exr`).
+///
+/// The timeout defaults to 900 s (`FORMA_RENDER_TIMEOUT_SECS`). Returns Blender's `FORMA_OK` summary line.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_photo_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<String, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let abs_out = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir: {e}"))?
+            .join(out)
+    };
+    if let Some(parent) = abs_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+        }
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("forma_photo_{}_{}", std::process::id(), seq);
+    let tmp_glb = std::env::temp_dir().join(format!("{stem}.glb"));
+    let tmp_py = std::env::temp_dir().join(format!("{stem}.py"));
+    std::fs::write(&tmp_glb, glb_bytes).map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
+    std::fs::write(&tmp_py, BLENDER_PHOTO_SCRIPT).map_err(|e| format!("write temp script {}: {e}", tmp_py.display()))?;
+
+    let args = vec![
+        "--python".to_string(),
+        tmp_py.to_string_lossy().into_owned(),
+        "--".to_string(),
+        tmp_glb.to_string_lossy().into_owned(),
+        abs_out.to_string_lossy().into_owned(),
+    ];
+    let res = run_blender(&args, blender_timeout_secs("FORMA_RENDER_TIMEOUT_SECS", 900), "photo render");
+    let _ = std::fs::remove_file(&tmp_glb);
+    let _ = std::fs::remove_file(&tmp_py);
+    let stdout = res?;
+    if !abs_out.exists() {
+        return Err(format!("Blender photo render produced no file at {}", abs_out.display()));
+    }
+    Ok(stdout
+        .lines()
+        .find(|l| l.starts_with("FORMA_OK:"))
+        .map(|l| l.trim_start_matches("FORMA_OK:").trim().to_string())
+        .unwrap_or_default())
 }
 
 /// Export a PolyMesh to a Blender `.blend` file via the optional Blender CLI bridge.
