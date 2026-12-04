@@ -1,0 +1,16 @@
+[package]
+name = "forma-lucerna"
+description = "Lucerna: zero-dependency pure-Rust path tracer for Forma scenes (interiors, product shots)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+forma-lang = { path = "../forma-lang" }

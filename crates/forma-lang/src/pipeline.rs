@@ -1627,8 +1627,8 @@ impl<'a> Parser<'a> {
                 let mut r = self.scene.staging.render.clone();
                 if let Some(v) = kw.get("engine") {
                     let e = v.as_str(&ctx)?.to_lowercase();
-                    if !matches!(e.as_str(), "cycles" | "eevee") {
-                        return Err(format!("{ctx}: engine must be \"cycles\" or \"eevee\""));
+                    if !matches!(e.as_str(), "cycles" | "eevee" | "lucerna") {
+                        return Err(format!("{ctx}: engine must be \"cycles\", \"eevee\" or \"lucerna\""));
                     }
                     r.engine = e;
                 }
