@@ -275,6 +275,9 @@ def main():
         scene.camera = auto_camera(scene)
 
     engine = str(rs.get("engine", "cycles")).lower()
+    if engine == "lucerna":
+        fail('render(engine="lucerna") is the built-in Rust path tracer (native forma built with '
+             '`--features lucerna`); use engine="cycles" or "eevee" for the Blender bridge')
     device = "CPU"
     if engine == "eevee":
         scene.render.engine = "BLENDER_EEVEE"

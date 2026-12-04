@@ -736,6 +736,17 @@ fn main() {
     }
 }
 
+/// Photoreal still: pure-Rust Lucerna path tracer for `render(engine="lucerna")`,
+/// otherwise the headless Blender Cycles/EEVEE bridge.
+fn photo_render(scene: &forma_core::Scene, path: &std::path::Path) -> Result<String, String> {
+    #[cfg(feature = "lucerna")]
+    if scene.staging.render.engine == forma_lucerna::ENGINE {
+        return forma_lucerna::render_to_path(scene, path);
+    }
+    // Without the `lucerna` feature, Scene::render_photo rejects engine="lucerna" with a hint.
+    scene.render_photo(path).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,15 +1412,5 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-}
-
-/// Photoreal still: pure-Rust Lucerna path tracer for `render(engine="lucerna")`,
-/// otherwise the headless Blender Cycles/EEVEE bridge.
-fn photo_render(scene: &forma_core::Scene, path: &std::path::Path) -> Result<String, String> {
-    if scene.staging.render.engine == forma_lucerna::ENGINE {
-        forma_lucerna::render_to_path(scene, path)
-    } else {
-        scene.render_photo(path).map_err(|e| e.to_string())
     }
 }

@@ -12,8 +12,13 @@ path = "src/main.rs"
 [dependencies]
 forma-core = { path = "../forma-core" }
 forma-lang = { path = "../forma-lang" }
-forma-lucerna = { path = "../forma-lucerna" }
+forma-lucerna = { path = "../forma-lucerna", optional = true }
 serde_json = "1.0"
 
 [lints]
 workspace = true
+
+[features]
+# Built-in pure-Rust Lucerna path tracer for `render(engine="lucerna")` photos.
+# Off by default to keep the standard binary small; the Blender bridge needs no feature.
+lucerna = ["dep:forma-lucerna"]

@@ -207,7 +207,7 @@ impl World {
         }
 
         let st = &scene.staging;
-        let mut lights: Vec<Light> = st.lights.values().map(|l| convert_light(l, k)).collect();
+        let mut lights: Vec<Light> = st.lights.iter().map(|(_, l)| convert_light(l, k)).collect();
 
         let env = match &st.environment {
             Some(Environment::Color { color, strength }) => Some(env::color_env(*color, *strength)),

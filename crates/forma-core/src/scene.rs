@@ -649,6 +649,13 @@ impl Scene {
                 path.display()
             )));
         }
+        if self.staging.render.engine == "lucerna" {
+            return Err(SceneError::OpFailed(
+                "render(engine=\"lucerna\") needs forma/forma-mcp built with `--features lucerna`; \
+                 use engine=\"cycles\" or \"eevee\" for the Blender bridge"
+                    .into(),
+            ));
+        }
         let glb = self.export_scene_glb_bytes(true)?;
         crate::export::render_photo_from_glb_bytes(&glb, path).map_err(SceneError::OpFailed)
     }
