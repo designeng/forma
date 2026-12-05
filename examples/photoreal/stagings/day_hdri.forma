@@ -1,0 +1,6 @@
+# Daylight from a captured world: Poly Haven "garden_nook" (CC0), a sunny garden seen through
+# the windows. Calibrated with tools/hdri_calibrate.py: strength 22.6 brings its 3.5 klx to a
+# physical ~80 klx (same scale as the physical sky); rotation 79 puts its sun (elev 26 deg) at
+# azimuth 245 deg, the same direction as stagings/day_sky.forma. Lamps off.
+hdri_world("assets/hdri/garden_nook.hdr", rot=79, s=22.6)
+cam_interior("main", 2.2, 2.65, -1.35, -1.75, h=1.3, lens=19, shift=-0.04)

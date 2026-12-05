@@ -1,0 +1,4 @@
+# Daylight, physical sky: afternoon sun from the south-west through the picture window.
+# Lamps off (a real daytime photo). Same camera for every backend.
+sky_day(elev=30, az=245)
+cam_interior("main", 2.2, 2.65, -1.35, -1.75, h=1.3, lens=19, shift=-0.04)

@@ -1,0 +1,5 @@
+# Calibration: white diffuse ground under the physical sky; a 2 m glass pane shades the x<0 half
+# of the measured area (the sun is high enough at elev>=30 for its shadow to cover it).
+ground = box(40, 40, 0.1, z0=-0.1) | mat("white", color=(0.8, 0.8, 0.8), roughness=1)
+pane = box(30, 30, 0.008, z0=1.0) | mat("glass", color=(0.97, 0.99, 0.98), roughness=0, transmission=1, ior=1.52)
+camera("main", pos=(0, -0.01, 30), target=(0, 0, 0), fov=12)

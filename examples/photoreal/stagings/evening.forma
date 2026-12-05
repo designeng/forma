@@ -1,0 +1,18 @@
+# Evening (blue hour): sun just below the horizon, all lamps on. Exposure +2.5 stops, as a
+# photographer would for a dusk interior. Physical lamp outputs (lib/lighting.forma).
+sky_dusk(az=245)
+# Floor lamp (800 lm A19 in an open drum shade) and table lamp (450 lm).
+bulb("lamp1_light", -2.2, -1.75, 1.5, lm=800)
+bulb("lamp2_light", -2.25, 1.35, 0.89, lm=450, r=0.025)
+# Pendant: 600 lm bulb inside the frosted globe; two 500 lm recessed downlights.
+bulb("pendant_light", -0.95, -0.2, 1.58, lm=600, r=0.03)
+downlight("dl_1", 0.9, 0.8, 2.785, lm=500)
+downlight("dl_2", 0.9, -1.4, 2.785, lm=500)
+# Lit fixtures glow: shades transmit light (approximated by a faint emission), lenses and
+# bulbs are visibly bright. Re-materialise the fixture parts with lit variants.
+lamp1_shade = m_lamp_shade(lamp1_shade, glow=1.2)
+lamp2_shade = m_lamp_shade(lamp2_shade, glow=1.2)
+lamp1_bulb = m_bulb(lamp1_bulb, strength=40)
+downlight_lens = m_bulb(downlight_lens, strength=60)
+pendant_globe = m_bulb(pendant_globe, strength=1.5)
+cam_interior("main", 2.2, 2.65, -1.35, -1.75, h=1.3, lens=19, shift=-0.04)

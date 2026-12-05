@@ -152,7 +152,16 @@ fn ms_fit(d: V3, sun: V3) -> V3 {
     let horizon = (-ve / 6.0).exp();
     let sun_el = sun.z.clamp(0.0087, 1.0);
     let s = sun_el.powf(0.2) * (-0.15 * d.dot(sun)).exp();
-    V3::new(1.0 + A.x * horizon, 1.0 + A.y * horizon, 1.0 + A.z * horizon) * K * s
+    V3::new(1.0 + A.x * horizon, 1.0 + A.y * horizon, 1.0 + A.z * horizon) * K * s * twilight_blue(sun)
+}
+
+/// Low-sun blue correction. Blender's multiple-scattering sky stays blue at sunset (light
+/// scattered many times plus ozone absorption); a single-scattering sky turns orange. Measured
+/// blue deficit of this model vs Blender 5.3 (ground irradiance + sky radiance, sun azimuth
+/// 245°): ×0.45 at −2°, ×0.52 at 0°, ×0.77 at 3°, ×0.91 at 8°, ≈1 from 20° up.
+fn twilight_blue(sun: V3) -> V3 {
+    let el = sun.z.clamp(-1.0, 1.0).asin().to_degrees();
+    V3::new(1.0, 1.0, 1.0 + 1.2 * (-(el + 2.0).max(0.0) / 4.0).exp())
 }
 /// Angular diameter of Blender's sky sun disc (degrees).
 pub const SUN_DISC_DEG: f32 = 0.545;
@@ -248,10 +257,13 @@ pub fn bake_sky(sun: V3, strength: f32, w: usize, h: usize) -> EnvMap {
             let c = if d.z >= 0.0 {
                 sky_radiance(d, sun) * ms_fit(d, sun)
             } else {
-                // Below the horizon: horizon colour fading into a dark ground, as Blender's sky.
+                // Below the horizon: the horizon's brightness in Blender's dark-blue ground tint
+                // (its hue is not carried over: toward a low sun it would make an orange ground).
                 let hz = V3::new(d.x, d.y, 0.02).norm();
                 let depr = (-d.z).clamp(0.0, 1.0).asin().to_degrees();
-                sky_radiance(hz, sun) * ms_fit(hz, sun) * V3::new(0.25, 0.37, 0.72) * (0.4 * (-depr / 4.0).exp() + 0.01)
+                let tint = V3::new(0.25, 0.37, 0.72);
+                let l = (sky_radiance(hz, sun) * ms_fit(hz, sun)).lum();
+                tint * (l / tint.lum()) * 0.37 * (0.4 * (-depr / 4.0).exp() + 0.01)
             };
             tex[y * w + x] = c * strength;
         }

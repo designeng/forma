@@ -1,0 +1,15 @@
+assets/
+*.glb
+work/
+# Large/derived render outputs: linear buffers, EXR references, Lucerna debug AOVs, interim runs.
+results/**/*.pfm
+results/**/*.exr
+results/**/*.albedo.png
+results/**/*.normal.png
+results/archive_bridge_v1/
+results/**/*.noisy.png
+# Regenerable with tools/run_benchmark.sh (kept local): references, heatmaps, low-spp ladders.
+results/reference/
+results/heatmaps/
+results/final/*_16.png
+results/final/*_64.png

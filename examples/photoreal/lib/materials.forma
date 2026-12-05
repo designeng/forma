@@ -1,0 +1,90 @@
+# Forma photoreal material library (prelude). Concatenate in front of a scene script:
+#   cat lib/materials.forma lib/lighting.forma scenes/living_room.forma | forma eval --photo out.png -
+# Run from examples/photoreal/ so the relative texture paths resolve (./fetch_assets.sh first).
+#
+# Usage: part = m_oak_floor(box(...))   or   part = box(...) | ... ; part = m_paint(part)
+# Every macro takes the mesh first; optional keyword overrides follow.
+#
+# Values are physical, not aesthetic:
+# - Albedo (`color`) is display sRGB of the measured diffuse reflectance. Fresh white emulsion
+#   reflects ~80-85 %, so walls use 0.92 sRGB (~0.83 linear), never 1.0 (no real paint is 100 %).
+# - Dielectrics: F0 comes from `ior` (1.5 -> 4 %). Roughness follows the finish:
+#   flat/matte 0.85-1, eggshell 0.6, satin 0.4, semi-gloss 0.25, gloss 0.1, polished stone 0.05-0.15.
+# - Metals: `metallic=1`, `color` = sRGB of the measured F0 (aluminium 0.96, stainless 0.84,
+#   brass (0.98,0.90,0.68), copper (0.98,0.82,0.76)); roughness sets brushed (0.3-0.45) vs polished (0.05-0.15).
+# - Texture maps are CC0 Poly Haven sets (fetch_assets.sh). `tile` is metres per repeat and
+#   matches each set's real-world capture size, so planks and weave read at the right scale.
+
+# ---------------------------------------------------------------- walls, ceilings, paint
+# Matte white emulsion over plaster: flat colour, plaster relief only from the normal map.
+def m_paint_wall(p, c=(0.92, 0.91, 0.89)) = p | mat("paint_wall", color=c, roughness=0.9, normal_tex="assets/tex/painted_plaster_wall_nor_gl.jpg", normal_strength=0.35, tile=2.5)
+# Ceiling: flat white, slightly brighter and rougher than walls.
+def m_paint_ceiling(p) = p | mat("paint_ceiling", color=(0.94, 0.94, 0.93), roughness=0.95)
+# Semi-gloss enamel for trim, baseboards, window frames and doors.
+def m_paint_trim(p, c=(0.93, 0.93, 0.91)) = p | mat("paint_trim", color=c, roughness=0.3)
+# Painted wood (door leaf) with a faint grain through the paint.
+def m_painted_wood(p, c=(0.90, 0.90, 0.88)) = p | mat("painted_wood", color=c, roughness=0.35, normal_tex="assets/tex/oak_veneer_01_nor_gl.jpg", normal_strength=0.25, tile=1.2)
+
+# ---------------------------------------------------------------- wood
+# Lacquered oak plank floor (~2 m capture); roughness map gives worn/clean variation.
+def m_oak_floor(p, tile=2.0) = p | mat("oak_floor", color=(1, 1, 1), roughness=0.45, tex="assets/tex/wood_floor_diff.jpg", normal_tex="assets/tex/wood_floor_nor_gl.jpg", rough_tex="assets/tex/wood_floor_rough.jpg", normal_strength=0.6, tile=tile)
+# Natural oak veneer (furniture, shelves).
+def m_oak(p, tile=1.0) = p | mat("oak", color=(1, 1, 1), roughness=0.5, tex="assets/tex/oak_veneer_01_diff.jpg", normal_tex="assets/tex/oak_veneer_01_nor_gl.jpg", rough_tex="assets/tex/oak_veneer_01_rough.jpg", normal_strength=0.5, tile=tile)
+# Oiled walnut veneer. The CC0 map is a light walnut; `stain` multiplies it to the dark
+# brown of oiled American walnut (set stain=(1, 1, 1) for the raw map).
+def m_walnut(p, tile=1.0, stain=(0.62, 0.48, 0.38)) = p | mat("walnut", color=stain, roughness=0.4, tex="assets/tex/walnut_veneer_diff.jpg", normal_tex="assets/tex/walnut_veneer_nor_gl.jpg", rough_tex="assets/tex/walnut_veneer_rough.jpg", normal_strength=0.4, tile=tile)
+
+# ---------------------------------------------------------------- stone, mineral
+# Honed marble (sills, table tops).
+def m_marble(p, tile=1.5) = p | mat("marble", color=(1, 1, 1), roughness=0.15, tex="assets/tex/marble_01_diff.jpg", normal_tex="assets/tex/marble_01_nor_gl.jpg", normal_strength=0.2, tile=tile)
+# Polished concrete (planters, floors).
+def m_concrete(p, tile=2.0) = p | mat("concrete", color=(1, 1, 1), roughness=0.7, tex="assets/tex/concrete_floor_02_diff.jpg", normal_tex="assets/tex/concrete_floor_02_nor_gl.jpg", rough_tex="assets/tex/concrete_floor_02_rough.jpg", normal_strength=0.5, tile=tile)
+# Unglazed terracotta.
+def m_terracotta(p) = p | mat("terracotta", color=(0.70, 0.40, 0.28), roughness=0.85)
+# Glazed ceramic (vases, mugs) and white porcelain.
+def m_ceramic(p, c=(0.85, 0.80, 0.72)) = p | mat("ceramic", color=c, roughness=0.08)
+def m_porcelain(p) = p | mat("porcelain", color=(0.93, 0.93, 0.91), roughness=0.05)
+
+# ---------------------------------------------------------------- glass
+# Clear float glass (thin glazing): rendered as architectural thin glass by both engines.
+def m_glass(p) = p | mat("glass", color=(0.97, 0.99, 0.98), roughness=0, transmission=1, ior=1.52)
+# Frosted / acid-etched glass.
+def m_frosted_glass(p) = p | mat("frosted_glass", color=(0.97, 0.98, 0.98), roughness=0.35, transmission=1, ior=1.52)
+
+# ---------------------------------------------------------------- metal
+def m_brushed_steel(p) = p | mat("brushed_steel", color=(0.84, 0.84, 0.83), metallic=1, roughness=0.35)
+def m_stainless(p) = p | mat("stainless", color=(0.84, 0.84, 0.83), metallic=1, roughness=0.12)
+def m_aluminium(p) = p | mat("aluminium", color=(0.96, 0.96, 0.97), metallic=1, roughness=0.3)
+def m_brass(p) = p | mat("brass", color=(0.98, 0.90, 0.68), metallic=1, roughness=0.25)
+def m_chrome(p) = p | mat("chrome", color=(0.90, 0.90, 0.91), metallic=1, roughness=0.04)
+# Black powder coat is paint (dielectric), not metal.
+def m_black_powder(p) = p | mat("black_powder", color=(0.06, 0.06, 0.06), roughness=0.45)
+
+# ---------------------------------------------------------------- textiles, leather
+# Grey wool herringbone upholstery (~0.5 m capture).
+def m_wool(p, c=(1, 1, 1), tile=0.5) = p | mat("wool", color=c, roughness=1, tex="assets/tex/poly_wool_herringbone_diff.jpg", normal_tex="assets/tex/poly_wool_herringbone_nor_gl.jpg", normal_strength=0.8, tile=tile)
+# Washed linen (cushions, curtains); tint with `c`.
+def m_linen(p, c=(1, 1, 1), tile=0.6) = p | mat("linen", color=c, roughness=1, tex="assets/tex/rough_linen_diff.jpg", normal_tex="assets/tex/rough_linen_nor_gl.jpg", normal_strength=0.7, tile=tile)
+# Plain-dyed curtain fabric (linen weave relief, flat colour).
+def m_curtain(p, c=(0.88, 0.85, 0.79)) = p | mat("curtain", color=c, roughness=1, normal_tex="assets/tex/rough_linen_nor_gl.jpg", normal_strength=0.6, tile=0.5, double_sided=true)
+# Boucle/plaid wool rug.
+def m_rug(p, tile=0.9) = p | mat("rug", color=(1, 1, 1), roughness=1, tex="assets/tex/wool_boucle_diff.jpg", normal_tex="assets/tex/wool_boucle_nor_gl.jpg", normal_strength=1, tile=tile)
+# Aniline leather.
+def m_leather(p, tile=0.8) = p | mat("leather", color=(1, 1, 1), roughness=0.45, tex="assets/tex/brown_leather_diff.jpg", normal_tex="assets/tex/brown_leather_nor_gl.jpg", rough_tex="assets/tex/brown_leather_rough.jpg", normal_strength=0.6, tile=tile)
+
+# ---------------------------------------------------------------- plastics, organics, misc
+def m_plastic_matte(p, c=(0.20, 0.20, 0.21)) = p | mat("plastic_matte", color=c, roughness=0.55)
+def m_plastic_gloss(p, c=(0.90, 0.90, 0.88)) = p | mat("plastic_gloss", color=c, roughness=0.15)
+def m_rubber(p) = p | mat("rubber", color=(0.05, 0.05, 0.05), roughness=0.8)
+# Leaf: waxy cuticle (roughness 0.4) over chlorophyll albedo (~0.08 linear green).
+def m_leaf(p, c=(0.25, 0.42, 0.18)) = p | mat("leaf", color=c, roughness=0.4, double_sided=true)
+def m_bark(p) = p | mat("bark", color=(0.30, 0.22, 0.16), roughness=0.9)
+def m_soil(p) = p | mat("soil", color=(0.16, 0.12, 0.09), roughness=1)
+def m_paper(p, c=(0.90, 0.88, 0.82)) = p | mat("paper", color=c, roughness=0.8)
+def m_book_cover(p, c=(0.40, 0.15, 0.12)) = p | mat("book_cover", color=c, roughness=0.6)
+def m_canvas_art(p, img="assets/tex/marble_01_diff.jpg") = p | mat("canvas_art", color=(1, 1, 1), roughness=0.85, tex=img, tile="fit")
+# Lamp shade: diffusing fabric. No translucent BSDF in Forma, so a lit shade glows by a faint
+# warm emission (`glow` W-ish strength) — the standard archviz approximation of light bleeding through.
+def m_lamp_shade(p, glow=0) = p | mat("lamp_shade", color=(0.93, 0.89, 0.80), roughness=1, emissive=(1.0, 0.78, 0.52), emissive_strength=glow, double_sided=true)
+# Visible bulb / LED panel surface (pair with a light() of matching colour).
+def m_bulb(p, strength=20) = p | mat("bulb", color=(1, 1, 1), emissive=(1.0, 0.82, 0.60), emissive_strength=strength)

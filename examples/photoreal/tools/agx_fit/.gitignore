@@ -1,0 +1,6 @@
+*.png
+*.pfm
+*.npy
+*.raw
+agx_looks.rs
+__pycache__/

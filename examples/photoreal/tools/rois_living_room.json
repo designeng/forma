@@ -1,0 +1,18 @@
+{
+  "_comment": "Regions of interest for the living_room 'main' camera, as [x0, y0, x1, y1] fractions of the frame.",
+  "neutral": {
+    "wall_right": [0.805, 0.17, 0.895, 0.28],
+    "wall_back_upper": [0.665, 0.20, 0.76, 0.28]
+  },
+  "flat": {
+    "wall_right": [0.805, 0.17, 0.895, 0.28],
+    "ceiling": [0.47, 0.03, 0.70, 0.08],
+    "wall_left": [0.008, 0.18, 0.06, 0.40],
+    "wall_back_upper": [0.665, 0.20, 0.76, 0.28]
+  },
+  "textured": {
+    "floor_shade": [0.70, 0.83, 0.94, 0.97],
+    "rug": [0.565, 0.80, 0.70, 0.89],
+    "sofa_seat": [0.66, 0.58, 0.78, 0.64]
+  }
+}

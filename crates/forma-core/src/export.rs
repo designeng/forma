@@ -252,6 +252,47 @@ fn fit_box_uv(p: Vec3, n: Vec3, lo: Vec3, hi: Vec3) -> [f32; 2] {
     [u as f32, (1.0 - v) as f32]
 }
 
+/// Texture coordinates of every face corner exactly as the `.glb` export writes `TEXCOORD_0`
+/// for textured materials, so other renderers (Lucerna) sample maps identically to Cycles.
+///
+/// Returns one entry per face: the corner UVs (glTF convention, `v` down the image) for faces
+/// whose material has texture maps or that carry explicit `unwrap()` UVs, else an empty `Vec`.
+/// `scale` is metres per model unit (`unit.meters_per_unit()`).
+pub fn texture_corner_uvs(mesh: &PolyMesh, scale: f64) -> Vec<Vec<[f32; 2]>> {
+    let tiling = |f: &crate::mesh::Face| -> Option<f64> {
+        mesh.materials
+            .get(f.mat_id as usize)
+            .and_then(|m| m.textures.as_ref())
+            .map(|t| if t.fit { 0.0 } else { (t.tile_m as f64).max(1e-6) })
+    };
+    let any_fit = mesh.faces.iter().any(|f| tiling(f) == Some(0.0));
+    let (fit_lo, fit_hi) = if any_fit {
+        let bb = mesh.aabb();
+        (bb.min * scale, bb.max * scale)
+    } else {
+        (Vec3::ZERO, Vec3::ZERO)
+    };
+    let finite = |x: f32| if x.is_finite() { x } else { 0.0 };
+    mesh.faces
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| {
+            if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
+                return f.uvs.iter().map(|u| [finite(u[0]), finite(u[1])]).collect();
+            }
+            let Some(tile) = tiling(f) else { return Vec::new() };
+            let n = mesh.face_normal(fi);
+            f.verts
+                .iter()
+                .map(|&vi| {
+                    let v = mesh.verts[vi] * scale;
+                    if tile == 0.0 { fit_box_uv(v, n, fit_lo, fit_hi) } else { world_box_uv(v, n, tile) }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 #[inline]
 fn normalize_f32_unit(n: [f32; 3], fallback: [f32; 3], yup: bool) -> [f32; 3] {
     if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {

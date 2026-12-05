@@ -1,0 +1,2 @@
+# Calibration: lacquered oak floor material under the open sky.
+ground = m_oak_floor(box(40, 40, 0.1, z0=-0.1))

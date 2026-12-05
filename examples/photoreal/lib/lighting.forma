@@ -1,0 +1,45 @@
+# Forma photoreal lighting, camera and render presets (prelude; pair with lib/materials.forma).
+#
+# Physical units. Light `power` is radiant watts (Blender convention; Lucerna is calibrated to
+# Cycles). Convert a lamp's luminous flux with  W = lm / (683 * Y)  where Y is the luminance of
+# the normalised light colour: 2700 K -> 0.49, 3000 K -> 0.53, 4000 K -> 0.68, 6500 K -> 0.95.
+#   A19 bulb 800 lm 2700 K ~ 2.4 W  |  LED downlight 500 lm 3000 K ~ 1.4 W  |  table lamp 450 lm ~ 1.3 W
+# Daylight: the physical sky delivers ~100 klx (sun) + 15 klx (sky) at sun_elev 45; interiors lit
+# by it read correctly at exposure 0 (AgX). Lamps are then dim, exactly as in a real daytime photo;
+# for an evening shot drop the sun (sun_elev ~ -2..3) and raise exposure +3..+5 stops.
+
+# ---------------------------------------------------------------- daylight / world
+# Clear physical sky; azimuth is counter-clockwise from +X (270 = sun due south, from -Y).
+def sky_day(elev=35, az=250, s=1) = env("sky", sun_elev=elev, sun_azimuth=az, strength=s)
+# Golden hour: low warm sun, long shadows.
+def sky_golden(az=250) = env("sky", sun_elev=8, sun_azimuth=az, strength=1)
+# Blue hour / dusk (sun just below the horizon): soft cool ambient, lamps dominate.
+def sky_dusk(az=250) = env("sky", sun_elev=-2, sun_azimuth=az, strength=1)
+# Real captured world (view through windows + its own sun). `s` calibrates it to physical
+# illuminance (see tools/hdri_calibrate.py); `rot` turns the world around +Z (degrees).
+def hdri_world(path, rot=0, s=1) = env("hdri", path=path, rotation=rot, strength=s)
+
+# ---------------------------------------------------------------- artificial lights
+# Incandescent/LED bulb as a small sphere light (soft shadows from the 3 cm filament glass).
+def bulb(name, x, y, z, lm=800, k=2700, y_lum=0.49, r=0.03) = light("point", pos=(x, y, z), power=lm / (683 * y_lum), temp=k, radius=r, name=name)
+# Recessed LED downlight: 60 deg beam, soft edge.
+def downlight(name, x, y, z, lm=500, k=3000, y_lum=0.53, beam=60) = light("spot", pos=(x, y, z), target=(x, y, 0), power=lm / (683 * y_lum), temp=k, angle=beam, blend=0.5, radius=0.04, name=name)
+# Accent spot (picture light, track spot) aimed at a target.
+def accent_spot(name, x, y, z, tx, ty, tz, lm=300, k=3000, y_lum=0.53, beam=35) = light("spot", pos=(x, y, z), target=(tx, ty, tz), power=lm / (683 * y_lum), temp=k, angle=beam, blend=0.6, radius=0.02, name=name)
+# Rectangular LED panel / photographic softbox (power in W, emits toward target).
+def soft_panel(name, x, y, z, tx, ty, tz, w=0.6, h=0.6, watts=20, k=4000) = light("area", pos=(x, y, z), target=(tx, ty, tz), size=(w, h), power=watts, temp=k, name=name)
+
+# ---------------------------------------------------------------- cameras
+# Eye-level architectural camera: level (pos.z == target.z) so verticals stay vertical;
+# reframe with vertical lens `shift` instead of tilting. 20-24 mm is the interior standard.
+def cam_interior(name, x, y, tx, ty, h=1.3, lens=22, shift=-0.05) = camera(name, pos=(x, y, h), target=(tx, ty, h), lens=lens, shift=(0, shift))
+# Seated-height vignette / detail shot (longer lens, gentle downward look).
+def cam_detail(name, x, y, z, tx, ty, tz, lens=50) = camera(name, pos=(x, y, z), target=(tx, ty, tz), lens=lens)
+
+# ---------------------------------------------------------------- render configurations
+# Fast look-dev (~seconds): low samples, half HD, denoised.
+def render_draft(engine="lucerna", cam="main") = render(engine=engine, samples=32, size=(960, 540), denoise=true, exposure=0, look="medium_high_contrast", camera=cam, bounces=6)
+# Benchmark / comparison quality: identical settings for every backend.
+def render_bench(engine="lucerna", cam="main", spp=256) = render(engine=engine, samples=spp, size=(1280, 720), denoise=true, exposure=0, look="medium_high_contrast", camera=cam, bounces=8)
+# Final still.
+def render_final(engine="cycles", cam="main", spp=1024) = render(engine=engine, samples=spp, size=(1920, 1080), denoise=true, exposure=0, look="medium_high_contrast", camera=cam, bounces=12)

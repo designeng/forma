@@ -100,10 +100,77 @@ def setup_gpu(scene):
     return "CPU"
 
 
+# Glass thinner than this (smallest object dimension, metres) is rendered as an architectural
+# thin pane; thicker glass keeps real refraction.
+THIN_GLASS_MAX_M = 0.03
+# Clear glass only: rougher (frosted) glass keeps the principled BSDF for its blur.
+THIN_GLASS_MAX_ROUGHNESS = 0.1
+
+
+def material_min_thickness():
+    """Largest 'smallest dimension' among mesh objects using each material (a material counts
+    as thin only if every object using it is thin)."""
+    out = {}
+    for o in bpy.data.objects:
+        if o.type != "MESH":
+            continue
+        d = min(o.dimensions) if o.dimensions else 0.0
+        for slot in o.material_slots:
+            if slot.material is not None:
+                m = slot.material.name
+                out[m] = max(out.get(m, 0.0), d)
+    return out
+
+
+def thin_glass_pane(mat, bsdf, out):
+    """Thin architectural glass (each face of a pane): Fresnel-weighted mirror reflection +
+    straight transparent transmission tinted by sqrt(colour), so a two-faced pane transmits
+    colour x (1-F)^2 (~0.86-0.90 for clear float glass), exactly like Lucerna's thin glass.
+    Transparent transmission is not a bounce, so views through windows are neither refracted
+    nor clamped by sample_clamp_indirect (with principled glass, exteriors seen through glass
+    came out ~2x too dark, flattened at the clamp value)."""
+    nt = mat.node_tree
+    base = bsdf.inputs["Base Color"].default_value
+    tint = tuple(max(0.0, float(c)) ** 0.5 for c in base[:3])
+    rough = float(bsdf.inputs["Roughness"].default_value)
+    ior = float(bsdf.inputs["IOR"].default_value) if bsdf.inputs.get("IOR") else 1.5
+    tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+    tr.inputs["Color"].default_value = (tint[0], tint[1], tint[2], 1.0)
+    gl = nt.nodes.new("ShaderNodeBsdfGlossy")
+    first_ok(lambda v: setattr(gl, "distribution", v), ("GGX", "MULTI_GGX"))
+    gl.inputs["Roughness"].default_value = rough
+    # Symmetric Schlick Fresnel F0 + (1-F0)(1-|cos|)^5 on both faces. (The Fresnel node uses
+    # 1/IOR on back faces, i.e. total internal reflection above ~41 deg on the second face of a
+    # non-refracting pane, which would wrongly block low sun.) Layer Weight "Facing" at blend
+    # 0.5 is exactly 1 - |N.I|.
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
+    lw = nt.nodes.new("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.5
+    p5 = nt.nodes.new("ShaderNodeMath")
+    p5.operation = "POWER"
+    p5.inputs[1].default_value = 5.0
+    fr = nt.nodes.new("ShaderNodeMath")
+    fr.operation = "MULTIPLY_ADD"
+    fr.inputs[1].default_value = 1.0 - f0
+    fr.inputs[2].default_value = f0
+    nt.links.new(lw.outputs["Facing"], p5.inputs[0])
+    nt.links.new(p5.outputs[0], fr.inputs[0])
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(fr.outputs[0], mix.inputs["Fac"])
+    nt.links.new(tr.outputs["BSDF"], mix.inputs[1])
+    nt.links.new(gl.outputs["BSDF"], mix.inputs[2])
+    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+
 def thin_glass_light_paths():
-    """Archviz thin-glass trick: transmissive materials let shadow and diffuse rays straight
-    through, so sun and sky light reach interiors behind windows without (noisy) caustics."""
+    """Glass handling for interiors.
+
+    Thin clear panes (windows, table tops, shelves) become architectural thin glass
+    (`thin_glass_pane`). Other transmissive materials (solid glass objects, frosted glass) keep
+    their principled BSDF for camera rays but let shadow and diffuse rays straight through,
+    so daylight reaches interiors behind them without (noisy) caustics."""
     n = 0
+    thickness = material_min_thickness()
     for mat in bpy.data.materials:
         if not mat.use_nodes or mat.node_tree is None:
             continue
@@ -114,6 +181,12 @@ def thin_glass_light_paths():
             continue
         tw = bsdf.inputs.get("Transmission Weight") or bsdf.inputs.get("Transmission")
         if tw is None or tw.is_linked or tw.default_value < 0.5:
+            continue
+        rough = bsdf.inputs.get("Roughness")
+        clear = rough is not None and not rough.is_linked and rough.default_value <= THIN_GLASS_MAX_ROUGHNESS
+        if clear and 0.0 < thickness.get(mat.name, 1.0) <= THIN_GLASS_MAX_M:
+            thin_glass_pane(mat, bsdf, out)
+            n += 1
             continue
         lp = nt.nodes.new("ShaderNodeLightPath")
         mx = nt.nodes.new("ShaderNodeMath")
@@ -290,12 +363,20 @@ def main():
         cy.samples = int(rs.get("samples", 128))
         cy.use_adaptive_sampling = True
         cy.max_bounces = int(rs.get("bounces", 8))
-        cy.diffuse_bounces = min(cy.max_bounces, 6)
-        cy.glossy_bounces = min(cy.max_bounces, 6)
+        # Full interior GI. Measured on examples/photoreal (Cycles vs itself): capping diffuse
+        # bounces at 6 and disabling reflective caustics removed 12-18 % of the indirect light
+        # in a daylit room (sun reflected off lacquered floors, stone and mirrors onto walls and
+        # ceiling) for a ~20 % speed gain and no visible noise change after OIDN. Refractive
+        # caustics stay off: windows are thin panes (see thin_glass_pane) and need none.
+        cy.diffuse_bounces = cy.max_bounces
+        cy.glossy_bounces = cy.max_bounces
         cy.transmission_bounces = max(cy.max_bounces, 8)
         cy.transparent_max_bounces = 16
-        cy.sample_clamp_indirect = 10.0
-        cy.caustics_reflective = False
+        # Scene-linear clamp. Forma lights are physical (a sunlit floor is ~35 W/sr/m2), so the
+        # usual 10 removed 13-16 % of a daylit room's bounce light; 100 is bias-free there and
+        # still catches sun-disc fireflies. FORMA_CLAMP_INDIRECT overrides (0 = off).
+        cy.sample_clamp_indirect = float(os.environ.get("FORMA_CLAMP_INDIRECT", "100"))
+        cy.caustics_reflective = True
         cy.caustics_refractive = False
         cy.use_denoising = bool(rs.get("denoise", True))
         if cy.use_denoising:

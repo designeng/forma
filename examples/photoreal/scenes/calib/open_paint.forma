@@ -1,0 +1,2 @@
+# Calibration: matte white paint under the open sky.
+ground = m_paint_wall(box(40, 40, 0.1, z0=-0.1))

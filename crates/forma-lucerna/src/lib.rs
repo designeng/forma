@@ -14,9 +14,12 @@
 
 pub mod bsdf;
 pub mod bvh;
+pub mod denoise;
 pub mod env;
+pub mod image;
 pub mod integrator;
 pub mod math;
+pub mod texture;
 pub mod tonemap;
 pub mod world;
 
@@ -42,6 +45,16 @@ pub struct Options {
     pub threads: usize,
     /// Cycles-style indirect sample clamp (`0` = off).
     pub clamp_indirect: f32,
+    /// Run the feature-guided à-trous denoiser on the result.
+    pub denoise: bool,
+}
+
+/// Indirect sample clamp, in scene-linear radiance (override: `FORMA_CLAMP_INDIRECT`, 0 = off).
+/// Forma lights are physical, so a sunlit floor is ~35 W/(sr·m²): Blender's usual clamp of 10
+/// cut 13–32 % of a daylit room's bounce light (and shifted its colour). 100 is bias-free for
+/// physically lit interiors while still catching paths that see the sun disc (~10⁷).
+fn clamp_indirect_env() -> f32 {
+    std::env::var("FORMA_CLAMP_INDIRECT").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0)
 }
 
 impl Options {
@@ -53,7 +66,8 @@ impl Options {
             max_bounces: rs.bounces,
             seed: 0,
             threads: 0,
-            clamp_indirect: 10.0,
+            clamp_indirect: clamp_indirect_env(),
+            denoise: rs.denoise,
         }
     }
 }
@@ -64,13 +78,23 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<V3>,
+    /// The raw Monte Carlo estimate before denoising (`None` when not denoised).
+    pub noisy: Option<Vec<V3>>,
+    /// Denoising features: first-hit albedo and shading normal.
+    pub albedo: Vec<V3>,
+    pub normal: Vec<V3>,
 }
 
 impl Image {
     /// Display-encoded 8-bit sRGB via AgX.
     pub fn to_srgb8(&self, exposure: f32, look: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.rgb.len() * 3);
-        for (i, c) in self.rgb.iter().enumerate() {
+        Self::encode_srgb8(&self.rgb, exposure, look)
+    }
+
+    /// AgX display encoding of any linear buffer.
+    pub fn encode_srgb8(rgb: &[V3], exposure: f32, look: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rgb.len() * 3);
+        for (i, c) in rgb.iter().enumerate() {
             let v = tonemap::agx(*c, exposure, look);
             // Ordered dither (±0.5 LSB) to avoid banding in smooth gradients.
             let dith = (hash64(i as u64) & 0xff) as f32 / 255.0 - 0.5;
@@ -91,7 +115,11 @@ impl Image {
                 n += 1;
             }
         }
-        if n == 0 { V3::ZERO } else { acc / n as f32 }
+        if n == 0 {
+            V3::ZERO
+        } else {
+            acc / n as f32
+        }
     }
 
     /// Little-endian PFM (linear float RGB, bottom-to-top rows).
@@ -143,30 +171,47 @@ pub fn render(scene: &Scene, opts: &Options) -> Result<(Image, Stats), String> {
     let (fw, fh) = (w as f32, h as f32);
 
     let work = || {
-        let mut done: Vec<(usize, Vec<V3>)> = Vec::new();
+        let mut done: Vec<(usize, Vec<Px>)> = Vec::new();
         loop {
             let t = next.fetch_add(1, Ordering::Relaxed);
             if t >= tiles {
                 break;
             }
             let (tx, ty) = (t % tiles_x * TILE, t / tiles_x * TILE);
-            let mut buf = Vec::with_capacity(TILE * TILE);
+            let mut buf: Vec<Px> = Vec::with_capacity(TILE * TILE);
             for y in ty..(ty + TILE).min(h) {
                 for x in tx..(tx + TILE).min(w) {
                     let pix = (y * w + x) as u64;
                     let mut rng = Rng::new(hash64(seed ^ pix), pix);
-                    let mut acc = V3::ZERO;
+                    let mut px = Px::default();
+                    let mut lum2 = 0.0f64;
                     for _ in 0..spp {
-                        // Tent-filtered sub-pixel jitter (≈ Blender's 1.5 px Blackman-Harris).
-                        let jx = tent(rng.f()) * 0.75;
-                        let jy = tent(rng.f()) * 0.75;
+                        // Importance-sampled pixel filter, identical to Cycles' default.
+                        let jx = pixel_filter(rng.f());
+                        let jy = pixel_filter(rng.f());
                         let d = cam.ray(x as f32 + 0.5 + jx, y as f32 + 0.5 + jy, fw, fh);
-                        let c = tracer.radiance(cam.pos, d, &mut rng);
+                        let (c, aov) = tracer.radiance_aov(cam.pos, d, &mut rng);
                         if c.is_finite() {
-                            acc += c;
+                            px.color += c;
+                            lum2 += (c.lum() as f64).powi(2);
                         }
+                        px.albedo += aov.albedo;
+                        px.normal += aov.normal;
+                        px.depth += aov.depth;
                     }
-                    buf.push(acc * inv_spp);
+                    px.color *= inv_spp;
+                    px.albedo *= inv_spp;
+                    px.normal = px.normal.norm();
+                    px.depth *= inv_spp;
+                    // Variance of the pixel mean.
+                    let m = px.color.lum() as f64;
+                    let n = spp as f64;
+                    px.variance = if spp > 1 {
+                        ((lum2 / n - m * m).max(0.0) * n / (n - 1.0) / n) as f32
+                    } else {
+                        m as f32 * m as f32
+                    };
+                    buf.push(px);
                 }
             }
             done.push((t, buf));
@@ -174,19 +219,19 @@ pub fn render(scene: &Scene, opts: &Options) -> Result<(Image, Stats), String> {
         done
     };
 
-    let mut rgb = vec![V3::ZERO; w * h];
-    let mut place = |t: usize, buf: Vec<V3>| {
+    let mut pxs = vec![Px::default(); w * h];
+    let mut place = |t: usize, buf: Vec<Px>| {
         let (tx, ty) = (t % tiles_x * TILE, t / tiles_x * TILE);
         let mut it = buf.into_iter();
         for y in ty..(ty + TILE).min(h) {
             for x in tx..(tx + TILE).min(w) {
-                rgb[y * w + x] = it.next().unwrap_or(V3::ZERO);
+                pxs[y * w + x] = it.next().unwrap_or_default();
             }
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let results: Vec<Vec<(usize, Vec<V3>)>> = std::thread::scope(|s| {
+        let results: Vec<Vec<(usize, Vec<Px>)>> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
             hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
@@ -199,6 +244,25 @@ pub fn render(scene: &Scene, opts: &Options) -> Result<(Image, Stats), String> {
         place(t, buf);
     }
 
+    let color: Vec<V3> = pxs.iter().map(|p| p.color).collect();
+    let albedo: Vec<V3> = pxs.iter().map(|p| p.albedo).collect();
+    let normal: Vec<V3> = pxs.iter().map(|p| p.normal).collect();
+    let (rgb, noisy) = if opts.denoise && w * h > 1 {
+        let variance: Vec<f32> = pxs.iter().map(|p| p.variance).collect();
+        let depth: Vec<f32> = pxs.iter().map(|p| p.depth).collect();
+        let b = denoise::Buffers {
+            width: w,
+            height: h,
+            color: &color,
+            variance: &variance,
+            albedo: &albedo,
+            normal: &normal,
+            depth: &depth,
+        };
+        (denoise::denoise(&b, denoise::Params::default()), Some(color))
+    } else {
+        (color, None)
+    };
     let stats = Stats {
         triangles: world.prims.len(),
         lights: world.lights.len(),
@@ -207,14 +271,58 @@ pub fn render(scene: &Scene, opts: &Options) -> Result<(Image, Stats), String> {
         threads,
         notes: world.notes.clone(),
     };
-    Ok((Image { width: opts.width, height: opts.height, rgb }, stats))
+    Ok((Image { width: opts.width, height: opts.height, rgb, noisy, albedo, normal }, stats))
+}
+
+/// Per-pixel accumulation.
+#[derive(Debug, Clone, Copy, Default)]
+struct Px {
+    color: V3,
+    albedo: V3,
+    normal: V3,
+    depth: f32,
+    variance: f32,
 }
 
 /// Inverse CDF of the tent distribution on `[-1, 1]`.
 #[inline]
-fn tent(u: f32) -> f32 {
-    let u = 2.0 * u;
-    if u < 1.0 { u.sqrt() - 1.0 } else { 1.0 - (2.0 - u).sqrt() }
+/// Pixel reconstruction filter as Cycles does it: a separable Blackman-Harris of filter
+/// width 1.5 px, which Cycles internally doubles to ±1.5 px support (σ ≈ 0.42 px), sampled by
+/// inverting its tabulated CDF. A narrower filter renders textures visibly crisper than
+/// Cycles; this matches Cycles' softness without blurring the image afterwards.
+fn pixel_filter(u: f32) -> f32 {
+    const N: usize = 256;
+    const HALF: f32 = 1.5;
+    static TABLE: std::sync::OnceLock<[f32; N]> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        // CDF of the window on a fine grid, then invert at N equally spaced quantiles.
+        const M: usize = 4096;
+        let bh = |x: f32| {
+            let v = std::f32::consts::TAU * (x / (2.0 * HALF) + 0.5);
+            (0.35875 - 0.48829 * v.cos() + 0.14128 * (2.0 * v).cos() - 0.01168 * (3.0 * v).cos()).max(0.0)
+        };
+        let mut cdf = vec![0f64; M + 1];
+        for i in 0..M {
+            let x = -HALF + 2.0 * HALF * (i as f32 + 0.5) / M as f32;
+            cdf[i + 1] = cdf[i] + bh(x) as f64;
+        }
+        let total = cdf[M];
+        let mut out = [0f32; N];
+        let mut j = 0;
+        for (k, o) in out.iter_mut().enumerate() {
+            let q = (k as f64 + 0.5) / N as f64 * total;
+            while cdf[j + 1] < q {
+                j += 1;
+            }
+            let f = (q - cdf[j]) / (cdf[j + 1] - cdf[j]).max(1e-30);
+            *o = -HALF + 2.0 * HALF * ((j as f64 + f) / M as f64) as f32;
+        }
+        out
+    });
+    let x = u * (N - 1) as f32;
+    let i = (x as usize).min(N - 2);
+    let f = x - i as f32;
+    t[i] * (1.0 - f) + t[i + 1] * f
 }
 
 /// Render with the scene's own render settings and write `.png` (AgX) or `.pfm` (linear).
@@ -240,16 +348,65 @@ pub fn render_to_path_with(scene: &Scene, path: &Path, opts: &Options) -> Result
         forma_core::render::encode_png_rgb(img.width, img.height, &rgb8)
     };
     std::fs::write(path, bytes).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    if std::env::var_os("FORMA_LUCERNA_DEBUG").is_some() {
+        write_debug_buffers(&img, path, rs.exposure as f32, &rs.look);
+    }
     let mut s = format!(
         "engine=lucerna {}x{} spp={} tris={} lights={} emitters={} threads={} [{:.2}s]",
         img.width, img.height, opts.spp, st.triangles, st.lights, st.emitters, st.threads, st.seconds
     );
-    if rs.denoise {
-        s.push_str(" (denoise: not yet implemented in lucerna)");
+    if img.noisy.is_some() {
+        s.push_str(" denoise=atrous");
     }
     for n in &st.notes {
         s.push_str("; ");
         s.push_str(n);
     }
     Ok(s)
+}
+
+/// `FORMA_LUCERNA_DEBUG=1`: write `<stem>.noisy.png`, `<stem>.albedo.png`, `<stem>.normal.png`
+/// and linear `<stem>.pfm` / `<stem>.noisy.pfm` next to the output (for quality evaluation).
+fn write_debug_buffers(img: &Image, path: &Path, exposure: f32, look: &str) {
+    let stem = path.with_extension("");
+    let (w, h) = (img.width, img.height);
+    let save_png = |suffix: &str, bytes: Vec<u8>| {
+        let _ = std::fs::write(
+            format!("{}.{suffix}.png", stem.display()),
+            forma_core::render::encode_png_rgb(w, h, &bytes),
+        );
+    };
+    let pfm = |rgb: &[V3]| {
+        Image { width: w, height: h, rgb: rgb.to_vec(), noisy: None, albedo: Vec::new(), normal: Vec::new() }.to_pfm()
+    };
+    let _ = std::fs::write(format!("{}.pfm", stem.display()), img.to_pfm());
+    if let Some(n) = &img.noisy {
+        save_png("noisy", Image::encode_srgb8(n, exposure, look));
+        let _ = std::fs::write(format!("{}.noisy.pfm", stem.display()), pfm(n));
+    }
+    let lin8 = |v: &[V3], f: &dyn Fn(V3) -> V3| -> Vec<u8> {
+        v.iter()
+            .flat_map(|c| {
+                let c = f(*c);
+                [c.x, c.y, c.z]
+            })
+            .map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            .collect()
+    };
+    save_png("albedo", lin8(&img.albedo, &|c| c.map(|x| x.max(0.0).powf(1.0 / 2.2))));
+    save_png("normal", lin8(&img.normal, &|n| (n + V3::ONE) * 0.5));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pixel_filter_matches_cycles_blackman_harris() {
+        let n = 20000;
+        let xs: Vec<f32> = (0..n).map(|i| super::pixel_filter((i as f32 + 0.5) / n as f32)).collect();
+        let mean = xs.iter().sum::<f32>() / n as f32;
+        let sd = (xs.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
+        assert!(mean.abs() < 1e-3, "mean {mean}");
+        assert!((sd - 0.4155).abs() < 0.01, "sigma {sd}");
+        assert!(xs.iter().all(|x| x.abs() <= 1.5));
+    }
 }

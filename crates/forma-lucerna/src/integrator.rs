@@ -20,6 +20,19 @@ pub struct Tracer<'a> {
     eps: f32,
 }
 
+/// First-hit feature buffers for denoising (albedo, shading normal, hit distance).
+/// Features follow perfect mirrors and thin glass to the first non-specular surface,
+/// as OpenImageDenoise expects.
+#[derive(Debug, Clone, Copy)]
+pub struct Aov {
+    pub albedo: V3,
+    pub normal: V3,
+    pub depth: f32,
+}
+
+/// Distance recorded for rays that escape to the environment.
+pub const SKY_DEPTH: f32 = 1.0e4;
+
 struct LightSample {
     wi: V3,
     dist: f32,
@@ -41,7 +54,11 @@ impl<'a> Tracer<'a> {
         }
         let c = if indirect && self.clamp_indirect > 0.0 {
             let m = c.max_comp();
-            if m > self.clamp_indirect { c * (self.clamp_indirect / m) } else { c }
+            if m > self.clamp_indirect {
+                c * (self.clamp_indirect / m)
+            } else {
+                c
+            }
         } else {
             c
         };
@@ -55,9 +72,11 @@ impl<'a> Tracer<'a> {
             if maxd <= 0.0 {
                 return t;
             }
-            let Some(h) = self.w.bvh.intersect(o, d, 0.0, maxd) else { return t };
+            let Some(h) = self.w.bvh.intersect(o, d, 0.0, maxd) else {
+                return t;
+            };
             let pr = &self.w.prims[h.prim as usize];
-            let pt = self.w.mats[pr.mat as usize].pass_through();
+            let pt = self.w.mats[pr.mat as usize].pass_through(d.dot(pr.ng));
             if pt.is_black() {
                 return V3::ZERO;
             }
@@ -138,7 +157,21 @@ impl<'a> Tracer<'a> {
     }
 
     /// Radiance along a camera ray.
-    pub fn radiance(&self, mut o: V3, mut d: V3, rng: &mut Rng) -> V3 {
+    pub fn radiance(&self, o: V3, d: V3, rng: &mut Rng) -> V3 {
+        self.trace(o, d, rng, None)
+    }
+
+    /// Radiance plus denoising features of the first non-specular hit.
+    pub fn radiance_aov(&self, o: V3, d: V3, rng: &mut Rng) -> (V3, Aov) {
+        let mut aov = Aov { albedo: V3::ONE, normal: -d, depth: SKY_DEPTH };
+        let l = self.trace(o, d, rng, Some(&mut aov));
+        (l, aov)
+    }
+
+    fn trace(&self, mut o: V3, mut d: V3, rng: &mut Rng, mut aov: Option<&mut Aov>) -> V3 {
+        // Specular throughput accumulated in front of the feature vertex (mirrors, glass).
+        let mut aov_mult = V3::ONE;
+        let mut aov_dist = 0.0f32;
         let w = self.w;
         let eps = self.eps;
         let mut l = V3::ZERO;
@@ -170,16 +203,15 @@ impl<'a> Tracer<'a> {
                         continue;
                     }
                     let dist = seg + t;
-                    let wgt = if prev_delta {
-                        1.0
-                    } else {
-                        power_heuristic(prev_pdf, dist * dist / (-denom * area))
-                    };
+                    let wgt = if prev_delta { 1.0 } else { power_heuristic(prev_pdf, dist * dist / (-denom * area)) };
                     self.add(&mut l, thr * radiance * wgt, indirect);
                 }
             }
 
             let Some(h) = hit else {
+                if let Some(a) = aov.take() {
+                    *a = Aov { albedo: aov_mult, normal: -d, depth: SKY_DEPTH };
+                }
                 if let Some(env) = &w.env {
                     let wgt = if prev_delta { 1.0 } else { power_heuristic(prev_pdf, env.pdf(d)) };
                     self.add(&mut l, thr * env.eval(d) * wgt, indirect);
@@ -191,17 +223,26 @@ impl<'a> Tracer<'a> {
             let m = &w.mats[pr.mat as usize];
             let p = o + d * h.t;
             let mut ng = pr.ng;
-            let mut ns = (pr.n[0] * (1.0 - h.u - h.v) + pr.n[1] * h.u + pr.n[2] * h.v).norm();
+            let ns0 = (pr.n[0] * (1.0 - h.u - h.v) + pr.n[1] * h.u + pr.n[2] * h.v).norm();
+            let sh = w.shade(pr, m, h.u, h.v, if ns0 == V3::ZERO { ng } else { ns0 });
+            let mut ns = sh.ns;
+            // Interpolated (unmapped) normal: the reference for bump shadowing, as in Cycles.
+            let mut nsm = if ns0 == V3::ZERO { ng } else { ns0 };
             if ng.dot(d) > 0.0 {
                 ng = -ng;
                 ns = -ns;
+                nsm = -nsm;
             }
             if ns == V3::ZERO || ns.dot(-d) <= 1e-4 {
                 ns = ng;
             }
 
+            aov_dist += h.t;
             // Emission (two-sided, like Cycles' emission closure).
             if !m.emission.is_black() {
+                if let Some(a) = aov.take() {
+                    *a = Aov { albedo: aov_mult, normal: ns, depth: aov_dist };
+                }
                 let wgt = if prev_delta || w.emit_total <= 0.0 {
                     1.0
                 } else {
@@ -214,13 +255,28 @@ impl<'a> Tracer<'a> {
             }
 
             // Straight pass-through (alpha cut-out / thin glass).
-            let pt = m.pass_through();
+            let pt = m.pass_through(d.dot(ng));
             let pp = pt.max_comp().clamp(0.0, 1.0);
             let mut surf_w = m.opacity;
             if pp > 0.0 {
                 if pp >= 0.9999 || rng.f() < pp {
                     thr *= pt / pp;
+                    aov_mult *= pt / pp;
                     o = p - ng * eps;
+                    // Rough (frosted) thin glass: scatter the through-ray over a GGX lobe
+                    // mirrored through the surface plane (clear glass keeps `d` exactly).
+                    if m.transmission > 0.0 && sh.alpha > 0.01 {
+                        let fr = Frame::new(ng);
+                        let wo = fr.to_local(-d);
+                        if wo.z > 0.0 {
+                            let hm = crate::bsdf::sample_ggx_vndf(wo, sh.alpha, rng.f(), rng.f());
+                            let r = hm * (2.0 * wo.dot(hm)) - wo;
+                            let t = V3::new(r.x, r.y, -r.z);
+                            if t.z < 0.0 {
+                                d = fr.to_world(t).norm();
+                            }
+                        }
+                    }
                     seg += h.t;
                     passes += 1;
                     if passes > MAX_PASSES {
@@ -231,13 +287,24 @@ impl<'a> Tracer<'a> {
                 surf_w /= 1.0 - pp;
             }
 
-            let surf = Surface {
-                base: m.base,
-                diffuse_w: (1.0 - m.metallic) * (1.0 - m.transmission),
-                f0: V3::splat(m.f0).lerp(m.base, m.metallic),
-                alpha: m.alpha,
-            };
             let frame = Frame::new(ns);
+            let surf = Surface {
+                base: sh.base,
+                diffuse_w: (1.0 - sh.metallic) * (1.0 - m.transmission),
+                f0: V3::splat(m.f0).lerp(sh.base, sh.metallic),
+                alpha: sh.alpha,
+                eta: m.ior,
+                metallic: sh.metallic,
+                ng: frame.to_local(nsm),
+            };
+            // Feature vertex: the first surface that is not a near-perfect mirror.
+            let mirror_like = surf.alpha < 0.02 && surf.diffuse_w < 0.05;
+            if mirror_like {
+                aov_mult *= surf.f0;
+            } else if let Some(a) = aov.take() {
+                let alb = surf.base * surf.diffuse_w + surf.f0 * (1.0 - surf.diffuse_w);
+                *a = Aov { albedo: aov_mult * alb, normal: ns, depth: aov_dist };
+            }
             let wo = frame.to_local(-d);
             let thr_s = thr * surf_w;
             let po = p + ng * eps;
@@ -277,7 +344,9 @@ impl<'a> Tracer<'a> {
             if bounce >= self.max_bounces {
                 break;
             }
-            let Some((wl, weight, pdf)) = surf.sample(wo, rng.f(), rng.f(), rng.f()) else { break };
+            let Some((wl, weight, pdf)) = surf.sample(wo, rng.f(), rng.f(), rng.f()) else {
+                break;
+            };
             let wi = frame.to_world(wl);
             if wi.dot(ng) <= 0.0 {
                 break;

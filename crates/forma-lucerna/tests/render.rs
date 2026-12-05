@@ -7,7 +7,7 @@ use forma_core::{Material, Scene};
 use forma_lucerna::{render, Options};
 
 fn opts(w: u32, h: u32, spp: u32) -> Options {
-    Options { width: w, height: h, spp, max_bounces: 64, seed: 1, threads: 2, clamp_indirect: 0.0 }
+    Options { width: w, height: h, spp, max_bounces: 64, seed: 1, threads: 2, clamp_indirect: 0.0, denoise: false }
 }
 
 /// White furnace: a non-absorbing diffuse sphere inside a uniform unit environment must
@@ -17,7 +17,14 @@ fn white_furnace_sphere_is_invisible() {
     let mut scene = Scene::new();
     let mut ball = make_sphere(1.0, 48, 24, 1);
     ball.assign_material(
-        Material { name: "white".into(), color: [1.0, 1.0, 1.0, 1.0], roughness: 1.0, metallic: 0.0, ior: 1.0, ..Material::default() },
+        Material {
+            name: "white".into(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 1.0,
+            metallic: 0.0,
+            ior: 1.0,
+            ..Material::default()
+        },
         None,
     );
     scene.set_part("ball", ball).expect("part");

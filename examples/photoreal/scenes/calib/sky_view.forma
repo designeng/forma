@@ -1,0 +1,2 @@
+# Calibration: the benchmark camera's view with the room removed — sky radiance near the horizon.
+ground = box(400, 400, 0.1, z0=-0.1) | mat("grey", color=(0.5, 0.5, 0.5), roughness=1)

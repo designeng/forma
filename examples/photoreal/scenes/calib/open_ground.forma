@@ -1,0 +1,2 @@
+# Calibration: white diffuse ground under the open sky (sun + sky irradiance), seen from above.
+ground = box(40, 40, 0.1, z0=-0.1) | mat("white", color=(0.8, 0.8, 0.8), roughness=1)
